@@ -22,7 +22,7 @@ Captured on the [live station](https://l8nitetx.com/) on 14 December 2026.
 
 ![L8Nite TX playing live audio with active left and right stereo spectrum meters](docs/screenshots/listener-desktop.webp)
 
-[View the mobile listener screenshot](docs/screenshots/listener-mobile.webp).
+<img src="docs/screenshots/listener-mobile.webp" width="390" alt="L8Nite TX mobile listener playing live audio with active left and right stereo spectrum meters">
 
 ## Install at l8nitetx.com
 
