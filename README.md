@@ -20,7 +20,7 @@ Follow the [five-lesson build course](docs/build-course.md) to make a browser au
 
 Captured on the [live station](https://l8nitetx.com/) on 14 December 2026.
 
-![L8Nite TX desktop listener with the now-playing panel, stereo spectrum, and playback controls](docs/screenshots/listener-desktop.webp)
+![L8Nite TX playing live audio with active left and right stereo spectrum meters](docs/screenshots/listener-desktop.webp)
 
 [View the mobile listener screenshot](docs/screenshots/listener-mobile.webp).
 
