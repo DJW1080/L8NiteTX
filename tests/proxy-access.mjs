@@ -85,7 +85,7 @@ test('preview warns about broad verifier permissions and accepts the fixture acc
   assert.match(warning, /permissions to 0600/);
 });
 
-test('viewer login unlocks balance and Neon themes without changing studio permissions', async t => {
+async function unlockFixture(t) {
   const { credentialsPath, password } = await fixture(t);
   const basePath = '/projects/test';
   const server = createAdminServer(createAdminHandler({ credentialsPath, basePath, secure: false,
@@ -99,12 +99,16 @@ test('viewer login unlocks balance and Neon themes without changing studio permi
     { method, headers: { cookie, origin }, redirect: 'manual', body });
   const signIn = (username, password, theme = 'dark', cookies = '') => send('/login', 'POST', cookies, new URLSearchParams({ username, password, theme }));
   const session = response => response.headers.getSetCookie()[0].split(';')[0];
-  assert.equal((await send('/line-in', 'POST')).status, 401);
   const newUnlocks = async cookie => {
     const response = await send('', 'GET', cookie);
     return (await response.text()).match(/data-new-unlocks="([^"]*)"/)[1];
   };
+  return { send, signIn, session, newUnlocks, origin, basePath, password };
+}
 
+test('viewer login unlocks balance and Neon themes without changing studio permissions', async t => {
+  const { send, signIn, session, newUnlocks, origin, basePath, password } = await unlockFixture(t);
+  assert.equal((await send('/line-in', 'POST')).status, 401);
   const rejected = await signIn('l8nite', 'wrong!', 'neon');
   assert.equal(rejected.status, 401);
   assert.equal(rejected.headers.getSetCookie().length, 0);
@@ -154,6 +158,39 @@ test('viewer login unlocks balance and Neon themes without changing studio permi
   assert.equal(admin.headers.getSetCookie().length, 1);
   assert.equal(await newUnlocks(session(admin)), '');
   assert.match(await (await send('','GET',session(admin))).text(), /data-studio-role="admin"/);
+});
+
+test('only a viewer signing in with the unlocked L8Nite theme gets the persistent equaliser', async t => {
+  const { send, signIn, session, newUnlocks, password } = await unlockFixture(t);
+  const prior = 'l8nite-balance=1; l8nite-bonus-themes=1';
+  const rejected = await signIn('l8nite', 'wrong!', 'l8nite', prior);
+  assert.equal(rejected.status, 401);
+  assert.deepEqual(rejected.headers.getSetCookie(), []);
+  for (const response of [
+    await signIn('l8nite', 'l8nite', 'l8nite', 'l8nite-balance=1'),
+    await signIn('l8nite', 'l8nite', 'tech', prior),
+    await signIn('fixture', password, 'l8nite', prior),
+  ]) {
+    assert.equal(response.status, 303);
+    assert.ok(!response.headers.getSetCookie().some(header => header.startsWith('l8nite-equaliser=')));
+    assert.equal(await newUnlocks(session(response)), '');
+  }
+  const viewer = await signIn('l8nite', 'l8nite', 'l8nite', prior);
+  assert.equal(viewer.status, 303);
+  const grant = viewer.headers.getSetCookie().find(header => header.startsWith('l8nite-equaliser='));
+  assert.match(grant, /^l8nite-equaliser=1; Path=\/projects\/test\/; SameSite=Strict; Max-Age=31536000/);
+  const cookie = session(viewer);
+  await send('', 'HEAD', cookie);
+  assert.deepEqual((await Promise.all([newUnlocks(cookie), newUnlocks(cookie)])).sort(), ['', 'equaliser']);
+  assert.equal((await send('/control', 'POST', cookie)).status, 403);
+  const logout = await send('/logout', 'POST', cookie);
+  assert.equal(logout.status, 303);
+  assert.equal(logout.headers.getSetCookie().length, 1);
+  assert.match(logout.headers.getSetCookie()[0], /^l8nite-admin=;.*Max-Age=0/);
+  const unlocked = prior + '; ' + grant.split(';')[0];
+  assert.equal((await send('/library', 'GET', unlocked)).status, 401);
+  const returning = await signIn('l8nite', 'l8nite', 'l8nite', unlocked);
+  assert.equal(await newUnlocks(session(returning)), '');
 });
 
 test('viewer verifications leave a slot for operator sign-in and password changes', async t => {

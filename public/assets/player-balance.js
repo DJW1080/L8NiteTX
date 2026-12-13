@@ -1,3 +1,5 @@
+import { createEqualiser, mountEqualiser } from './player-equaliser.js?v=eq-1';
+
 // A balance control attenuates one channel without folding it into the other.
 export function createStereoBalance(context, value = 0, output = context.destination) {
   const input = context.createGain();
@@ -15,19 +17,30 @@ export function createStereoBalance(context, value = 0, output = context.destina
   left.connect(merge, 0, 0);
   right.connect(merge, 0, 1);
   merge.connect(output);
+  let equaliser;
   return {
     input,
     set(value) {
       left.gain.setTargetAtTime(1 - Math.max(0, value), context.currentTime, 0.01);
       right.gain.setTargetAtTime(1 + Math.min(0, value), context.currentTime, 0.01);
     },
+    setEqualiser(gains, active) {
+      // Keep the original direct path until the first non-flat adjustment.
+      if (active && !equaliser) {
+        equaliser = createEqualiser(context, output);
+        merge.disconnect();
+        merge.connect(equaliser.input);
+      }
+      equaliser?.set(gains, active);
+    },
     disconnect() {
+      equaliser?.disconnect();
       for (const node of [input, split, left, right, merge]) node.disconnect();
     },
   };
 }
 
-export function mountPlayerBalance(control, AudioEngine) {
+export function mountPlayerBalance(control, AudioEngine, equaliserPanel) {
   const slider = control.querySelector('input');
   const feedback = control.querySelector('output');
   const key = 'l8nite-tx-balance';
@@ -35,6 +48,7 @@ export function mountPlayerBalance(control, AudioEngine) {
   let value = 0;
   let graph, nativeContext, element, source;
   let activating = false;
+  let eqGains, eqActive = false;
 
   function describe() {
     const text = value === 0 ? 'Centre' : Math.abs(Math.round(value * 100)) + '% ' + (value < 0 ? 'left' : 'right');
@@ -44,7 +58,7 @@ export function mountPlayerBalance(control, AudioEngine) {
   }
 
   async function applyNative() {
-    if (!element || activating || (!source && value === 0)) return;
+    if (!element || activating || (!source && value === 0 && !eqActive)) return;
     const current = element;
     let context;
     try {
@@ -52,15 +66,16 @@ export function mountPlayerBalance(control, AudioEngine) {
       context = nativeContext;
       activating = true;
       if (context.state !== 'running') await context.resume();
-      if (element !== current || context !== nativeContext || (!source && value === 0)) return;
+      if (element !== current || context !== nativeContext || (!source && value === 0 && !eqActive)) return;
       graph ??= createStereoBalance(context, value);
+      graph.setEqualiser(eqGains, eqActive);
       if (!source) {
         source = context.createMediaElementSource(current);
         source.connect(graph.input);
       }
       graph.set(value);
     } catch {
-      if (element === current) feedback.textContent = 'Balance unavailable';
+      if (element === current) feedback.textContent = 'Audio controls unavailable';
     } finally {
       if (context === nativeContext) {
         activating = false;
@@ -101,6 +116,12 @@ export function mountPlayerBalance(control, AudioEngine) {
   window.addEventListener('pageshow', refresh);
   document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
   refresh();
+  mountEqualiser(equaliserPanel, AudioEngine, (gains, active) => {
+    eqGains = gains;
+    eqActive = active;
+    if (element) void applyNative();
+    else graph?.setEqualiser(gains, active);
+  });
 
   function detachNative() {
     element = undefined;
@@ -110,6 +131,7 @@ export function mountPlayerBalance(control, AudioEngine) {
   return {
     desktopOutput(context, output) {
       graph = createStereoBalance(context, value, output);
+      graph.setEqualiser(eqGains, eqActive);
       return graph.input;
     },
     attachNative(audio) {

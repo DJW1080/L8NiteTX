@@ -484,7 +484,9 @@ export function createAdminHandler({
     const cookies = [sessionCookie(token, sessionSeconds)];
     if (role === 'viewer') {
       const previous = new Set(cookieHeader.split(';').map(cookie => cookie.trim()));
-      const grants = loginTheme === 'neon' ? ['balance', 'bonus-themes'] : ['balance'];
+      const grants = ['balance'];
+      if (loginTheme === 'neon') grants.push('bonus-themes');
+      if (loginTheme === 'l8nite' && previous.has('l8nite-bonus-themes=1')) grants.push('equaliser');
       for (const grant of grants) {
         const cookie = `l8nite-${grant}=1`;
         if (!previous.has(cookie)) newUnlocks.push(grant);

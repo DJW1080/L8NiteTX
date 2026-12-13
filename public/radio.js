@@ -1,5 +1,5 @@
 import { recordPageOpen } from './assets/visit.js';
-import { mountPlayerBalance } from './assets/player-balance.js?v=iphone-audio';
+import { mountPlayerBalance } from './assets/player-balance.js?v=eq-1';
 import { mountTrackArtwork } from './assets/track-artwork.js';
 import { playbackDiagnostics, playbackFailure } from './assets/playback-diagnostics.js?v=apple-recovery';
 import { createStationClock, formatTrackTime, formatUptime } from "./assets/radio-clock.js";
@@ -171,7 +171,7 @@ function createPlayer() {
   const syncUrl = new URL("./radio-sync", configUrl);
   const AudioEngine = window.AudioContext || window.webkitAudioContext;
   const balanceControl = document.querySelector('[data-player-balance]');
-  const balance = balanceControl && mountPlayerBalance(balanceControl, AudioEngine);
+  const balance = balanceControl && mountPlayerBalance(balanceControl, AudioEngine, document.querySelector('[data-equaliser]'));
   const appleMobile = /iPhone|iPad|iPod/i.test(navigator.userAgent) ||
     (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
   const apple = appleMobile || /Macintosh/i.test(navigator.userAgent);

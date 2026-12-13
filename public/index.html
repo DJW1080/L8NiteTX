@@ -19,11 +19,11 @@
   <link rel="stylesheet" href="./assets/air-light.css?v=mobile-uptime">
   <link rel="stylesheet" href="./assets/console-theme.css?v=spectrum-palettes">
   <link rel="stylesheet" href="./assets/spectrum.css?v=spectrum-palettes">
-  <link rel="stylesheet" href="./assets/listener-console.css?v=audio-recovery">
+  <link rel="stylesheet" href="./assets/listener-console.css?v=heading-icons">
   <script src="./assets/theme.js?v=fullscreen-theme"></script>
   <script type="module" src="./assets/listener-nav.js?v=header-history"></script>
   <script type="module" src="./assets/spectrum-fullscreen.js?v=fullscreen-theme"></script>
-  <script type="module" src="./radio.js?v=apple-recovery"></script>
+  <script type="module" src="./radio.js?v=eq-1"></script>
 </head>
 <body>
   <a class="skip-link" href="#listen">Skip to the player</a>
@@ -36,10 +36,10 @@
       <div><p class="kicker masthead-kicker">Internet radio</p><h1>L8Nite <b>TX</b></h1><p class="station-signature">Music Technology After Dark</p></div>
     </div>
     <nav class="station-nav" aria-label="Station">
-      <a href="#home" aria-current="page"><svg aria-hidden="true"><use href="./assets/listener-icons.svg?v=station-guide#home"></use></svg>Home</a>
-      <a href="#schedule"><svg aria-hidden="true"><use href="./assets/listener-icons.svg?v=station-guide#music"></use></svg>Schedule</a>
-      <a href="#recent"><svg aria-hidden="true"><use href="./assets/listener-icons.svg?v=station-guide#list"></use></svg>Recently played</a>
-      <a href="#about"><svg aria-hidden="true"><use href="./assets/listener-icons.svg?v=station-guide#info"></use></svg>About</a>
+      <a href="#home" aria-current="page"><svg aria-hidden="true"><use href="./assets/listener-icons.svg?v=heading-icons#home"></use></svg>Home</a>
+      <a href="#schedule"><svg aria-hidden="true"><use href="./assets/listener-icons.svg?v=heading-icons#music"></use></svg>Schedule</a>
+      <a href="#recent"><svg aria-hidden="true"><use href="./assets/listener-icons.svg?v=heading-icons#list"></use></svg>Recently played</a>
+      <a href="#about"><svg aria-hidden="true"><use href="./assets/listener-icons.svg?v=heading-icons#info"></use></svg>About</a>
     </nav>
     <div class="header-broadcast">
       <div class="air-status">
@@ -63,8 +63,8 @@
     <section class="player" id="listen" tabindex="-1" aria-labelledby="now-playing-label">
       <div class="now-panel">
         <header class="receiver-heading">
-          <h2 id="now-playing-label">Now playing</h2>
-          <span class="receiver-format"><strong data-stream-quality>—</strong><svg aria-hidden="true"><use href="./assets/listener-icons.svg?v=station-guide#bar-chart-2"></use></svg></span>
+          <h2 id="now-playing-label" class="heading-label"><svg aria-hidden="true"><use href="./assets/listener-icons.svg?v=heading-icons#play-circle"></use></svg>Now playing</h2>
+          <span class="receiver-format"><strong data-stream-quality>—</strong><svg aria-hidden="true"><use href="./assets/listener-icons.svg?v=heading-icons#bar-chart-2"></use></svg></span>
         </header>
         <div class="receiver-screen">
           <div class="player-track-text">
@@ -93,7 +93,7 @@
       <div class="output-panel">
         <figure class="programme-spectrum" aria-labelledby="spectrum-title">
           <figcaption id="spectrum-caption">
-            <span id="spectrum-title">Stereo spectrum</span>
+            <span id="spectrum-title" class="heading-label"><svg aria-hidden="true"><use href="./assets/listener-icons.svg?v=heading-icons#waveform"></use></svg>Stereo spectrum</span>
             <small class="spectrum-range" title="Band levels from −72 to 0 dBFS. Peak steps at −12, −8 and −4 dBFS.">Peak ≥ −12 dBFS</small>
             <span data-spectrum-status role="status">Standby</span>
             <button type="button" class="spectrum-fullscreen" data-spectrum-fullscreen hidden aria-label="Full screen analyser" title="Full screen analyser">
@@ -168,27 +168,59 @@
           </div>
         </div>
       </div>
+      <section class="station-panel equaliser" data-equaliser hidden aria-labelledby="eq-title">
+        <header class="panel-heading">
+          <h2 id="eq-title">
+            <button type="button" class="heading-label" aria-expanded="true" aria-controls="eq-bank">
+              <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+                <path d="M5 3v8m0 6v4M12 3v2m0 6v10M19 3v10m0 6v2M2.5 14h5m2-6h5m2 8h5"/>
+              </svg>
+              Graphic equaliser
+              <svg class="eq-chevron" viewBox="0 0 20 20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2"><path d="m5 8 5 5 5-5"/></svg>
+            </button>
+          </h2>
+          <div class="eq-tools">
+            <select aria-label="Equaliser preset"></select>
+            <button type="button" class="eq-reset" aria-label="Reset equaliser to flat" title="Reset to flat">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 5v6h6M3 11a9 9 0 1 1 2 7"/></svg>
+              <span>Reset</span>
+            </button>
+            <button type="button" role="switch" aria-label="Equaliser" aria-checked="true"><span>On</span></button>
+          </div>
+        </header>
+        <div class="eq-bank" id="eq-bank" role="group" aria-label="Equaliser bands in hertz">
+          <div class="eq-scale" aria-hidden="true"><span>dB</span><div><span>+12</span><span>+6</span><span>0</span><span>−6</span><span>−12</span></div><span>Hz</span></div>
+          <svg class="eq-plot" aria-hidden="true" viewBox="0 0 10 24" preserveAspectRatio="none">
+            <defs><linearGradient id="eq-fill" x1="0" y1="0" x2="0" y2="1"><stop stop-color="currentColor" stop-opacity=".24"/><stop offset="1" stop-color="currentColor" stop-opacity="0"/></linearGradient></defs>
+            <path class="eq-grid" d="M0 0h10M0 6h10M0 18h10M0 24h10"/>
+            <path class="eq-zero" d="M0 12h10"/>
+            <path class="eq-shade" fill="url(#eq-fill)"/>
+            <path class="eq-line" fill="none"/>
+          </svg>
+        </div>
+      </section>
       <noscript><p class="player-caption">Enable JavaScript to use the station player.</p></noscript>
     </section>
 
     <div class="station-grid">
       <section class="station-panel" id="schedule" tabindex="-1" aria-labelledby="schedule-title">
         <header class="panel-heading">
-          <h2 id="schedule-title"><svg aria-hidden="true"><use href="./assets/listener-icons.svg?v=station-guide#clock"></use></svg>Today’s schedule</h2>
+          <h2 id="schedule-title" class="heading-label"><svg aria-hidden="true"><use href="./assets/listener-icons.svg?v=heading-icons#clock"></use></svg>Today’s schedule</h2>
           <p class="panel-caption" data-schedule-zone hidden></p>
         </header>
         <ul class="schedule-list" data-schedule><li class="schedule-empty">No schedule published.</li></ul>
       </section>
       <section class="station-panel" id="recent" tabindex="-1" hidden aria-labelledby="recent-title">
         <header class="panel-heading">
-          <h2 id="recent-title">Recently played</h2>
-          <svg aria-hidden="true"><use href="./assets/listener-icons.svg?v=station-guide#music"></use></svg>
+          <h2 id="recent-title" class="heading-label"><svg aria-hidden="true"><use href="./assets/listener-icons.svg?v=heading-icons#music"></use></svg>Recently played</h2>
         </header>
         <ol class="history" data-history></ol>
       </section>
     </div>
     <section class="station-panel about-station" id="about" tabindex="-1" aria-labelledby="about-title" hidden>
-      <header class="panel-heading"><h2 id="about-title">About L8Nite TX</h2></header>
+      <header class="panel-heading">
+        <h2 id="about-title" class="heading-label"><svg aria-hidden="true"><use href="./assets/listener-icons.svg?v=heading-icons#info"></use></svg>About L8Nite TX</h2>
+      </header>
       <div class="about-copy">
         <p>L8Nite TX is an independent internet radio station broadcasting electronic music in lossless stereo.</p>
         <dl class="station-details">
@@ -218,7 +250,7 @@
   <footer class="site-footer">
     <div class="footer-inner shell">
       <div class="footer-info" role="group" aria-label="Station information" tabindex="0">
-        <span class="footer-brand"><strong>L8Nite TX</strong><span class="footer-extra"> Music Technology After Dark</span></span>
+        <span class="footer-brand"><strong>L8Nite TX</strong></span>
         <span>24/7 · FLAC<span class="footer-extra"> · Online worldwide</span></span>
         <span class="footer-extra">Est 2026</span>
       </div>
@@ -228,7 +260,7 @@
       </a>
       <details class="theme-picker" hidden>
         <summary class="footer-control" aria-label="Choose colour theme" title="Choose colour theme">
-          <svg class="theme-symbol" width="16" height="16" aria-hidden="true"><use href="./assets/listener-icons.svg?v=station-guide#sun"></use></svg>
+          <svg class="theme-symbol" width="16" height="16" aria-hidden="true"><use href="./assets/listener-icons.svg?v=heading-icons#sun"></use></svg>
           Theme
         </summary>
       </details>

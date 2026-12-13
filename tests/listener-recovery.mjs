@@ -528,6 +528,66 @@ function appleFeed(allowContinuous = false) {
   return { handle, calls };
 }
 
+for (const device of ['Desktop Chrome', 'iPhone 13', 'Pixel 7']) {
+  test(device + ' unlocks EQ during playback, filters the signal and bypasses on the same feed', options, async t => {
+    const { handle, calls } = appleFeed(true);
+    const { page, origin } = await openStation(t, handle, device);
+    await page.addInitScript(() => {
+      const connect = AudioNode.prototype.connect;
+      window.level = () => 0;
+      window.filterOutputs = 0;
+      AudioNode.prototype.connect = function (target, ...args) {
+        if (this instanceof BiquadFilterNode && !(target instanceof BiquadFilterNode)) {
+          window.filterOutputs++;
+          const meter = this.context.createAnalyser();
+          const samples = new Float32Array(meter.fftSize);
+          connect.call(this, meter);
+          window.level = () => {
+            meter.getFloatTimeDomainData(samples);
+            return Math.max(...samples);
+          };
+        }
+        return connect.call(this, target, ...args);
+      };
+    });
+    await page.goto(origin);
+    const eq = page.locator('[data-equaliser]');
+    const play = page.locator('#listen [data-play]');
+    await play.click();
+    await page.locator('#listen [data-play][data-state=playing]').waitFor({ timeout: 8000 });
+    assert.equal(await eq.isVisible(), false);
+    await page.evaluate(() => {
+      document.cookie = 'l8nite-equaliser=1; path=/';
+      window.dispatchEvent(new Event('focus'));
+    });
+    await eq.waitFor();
+    assert.equal(await page.evaluate(() => window.filterOutputs), 0, 'flat starts on the original audio path');
+    const mid = eq.getByRole('slider', { name: '500 Hz', exact: true });
+    await mid.press('Home');
+    assert.equal(await eq.locator('select').inputValue(), 'Custom');
+    await page.waitForFunction(() => window.level() > .01 && window.level() < .04, null, { timeout: 5000 });
+    const power = eq.getByRole('switch');
+    await power.click();
+    await page.waitForFunction(() => window.level() > .05);
+    await power.click();
+    await page.waitForFunction(() => window.level() > .01 && window.level() < .04);
+    assert.equal(await page.evaluate(() => window.filterOutputs), 1);
+    assert.equal(calls.continuous, device === 'Pixel 7' ? 1 : 0);
+    assert.equal(calls.releases, 0);
+    assert.equal(calls.monitor, 0);
+    await play.click();
+    await page.getByRole('button', { name: 'Stop listening' }).click();
+    await page.reload();
+    await eq.waitFor();
+    assert.equal(await mid.inputValue(), '-12');
+    await eq.locator('.eq-reset').click();
+    assert.equal(await mid.inputValue(), '0');
+    await page.context().clearCookies();
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    assert.equal(await eq.isVisible(), false);
+  });
+}
+
 test('iPhone plays public FLAC blocks through one media stream even if continuous FLAC fails', options, async t => {
   const { handle, calls } = appleFeed();
   const { page, origin } = await openStation(t, handle, 'iPhone 13');

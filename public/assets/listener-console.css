@@ -56,6 +56,8 @@ body { min-height: 100vh; display: flex; flex-direction: column; background: var
 .receiver-heading h2, .panel-heading h2, .programme-spectrum figcaption {
   color: var(--text); font: 700 clamp(18px, 2.7vw, 28px)/1.15 var(--sans); text-transform: none; letter-spacing: -.035em;
 }
+.heading-label { display: flex; align-items: center; flex: none; gap: 9px; }
+.heading-label > svg:first-child { flex: none; width: 27px; height: 27px; color: var(--accent); }
 .receiver-format, .spectrum-range, .programme-spectrum [data-spectrum-status] { color: var(--muted); font: 400 clamp(11px, 1.6vw, 16px)/1.4 var(--mono); letter-spacing: 0; }
 .receiver-format { display: inline-flex; align-items: center; gap: 12px; }
 .receiver-format strong { font-weight: 500; }
@@ -196,9 +198,95 @@ body:not([data-view="home"]) .view-recovery:has(button:not([hidden])) {
 .station-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; margin-top: 19px; }
 body:not([data-view="home"]) .station-grid { margin-top: 0; }
 .station-panel { padding: 0; min-height: 0; }
-.panel-heading h2 { display: flex; align-items: center; gap: 12px; margin: 0; }
-.panel-heading svg { width: 27px; height: 27px; }
 .panel-heading .panel-caption { margin: 0; text-align: end; color: var(--muted); font-size: clamp(12px, 1.7vw, 17px); }
+
+/* The unlocked faders use the receiver palette and sit below its transport. */
+.equaliser { overflow: hidden; }
+.equaliser .panel-heading { padding-block: 7px; }
+.equaliser:has([aria-expanded="false"]) .panel-heading { border-bottom: 0; }
+.eq-tools, .eq-tools button {
+  display: inline-flex; align-items: center; gap: 9px; color: var(--text);
+}
+.equaliser h2 button {
+  padding: 0; min-height: 32px; color: inherit; letter-spacing: inherit; border: 0; background: none; text-align: left;
+}
+.equaliser h2 button:hover { color: var(--accent); }
+.equaliser .eq-chevron { width: 18px; height: 18px; color: var(--muted); }
+.equaliser [aria-expanded="true"] .eq-chevron { transform: rotate(180deg); }
+.eq-tools :is(button, select) {
+  font: 600 14px/1 var(--sans); min-height: 34px; padding: 0 10px; color: var(--text);
+  background: var(--surface); border: 1px solid var(--frame); border-radius: 5px; cursor: pointer;
+}
+.eq-tools select { min-width: 132px; }
+.eq-tools :is(button, select):hover { border-color: var(--play-start); }
+.eq-tools .eq-reset svg { width: 16px; height: 16px; color: var(--play-start); }
+.eq-tools [role="switch"] {
+  border: 0; background: none; min-width: 80px; padding: 0 0 0 6px; font-family: var(--mono);
+}
+.eq-tools [role="switch"]::before {
+  content: ""; width: 38px; height: 22px; border-radius: 15px;
+  background: radial-gradient(circle at 11px 50%, var(--text) 7px, transparent 8px), var(--frame);
+}
+.eq-tools [aria-checked="true"] { color: var(--play-start); }
+.eq-tools [aria-checked="true"]::before {
+  background: radial-gradient(circle at calc(100% - 11px) 50%, var(--play-ink) 7px, transparent 8px), var(--play-start);
+}
+.eq-bank {
+  --eq-height: 132px;
+  --eq-cap: 14px;
+  --eq-key: 26px;
+  --eq-scale: 38px;
+  display: grid; grid-template-columns: var(--eq-scale) repeat(10, minmax(0, 1fr));
+  grid-template-rows: 22px var(--eq-height) 22px; padding: 11px 16px 14px;
+  color: var(--muted); background: var(--screen); font: 13px/1 var(--mono);
+}
+.eq-scale, .eq-band {
+  grid-row: 1 / -1; display: grid; grid-template-rows: 22px var(--eq-height) 22px; align-items: center;
+  justify-items: center; min-width: 0; position: relative;
+}
+.eq-scale { text-align: right; grid-column: 1; justify-items: end; padding-right: 8px; font-size: .86em; }
+.eq-scale div {
+  display: flex; flex-direction: column; justify-content: space-between; line-height: 0;
+  height: calc(100% - var(--eq-cap));
+}
+.eq-plot { grid-area: 2 / 2 / 3 / -1; align-self: center; width: 100%; height: calc(100% - var(--eq-cap)); color: var(--play-start); overflow: visible; }
+.eq-plot path { vector-effect: non-scaling-stroke; }
+.eq-grid { stroke: var(--line); fill: none; stroke-dasharray: 3 4; }
+.eq-zero { stroke: var(--line-strong); }
+.eq-line { stroke: currentColor; stroke-width: 1.75; stroke-linejoin: round; }
+.eq-band span:first-child { color: var(--play-start); font-weight: 700; }
+.eq-band span:last-child { color: var(--text); align-self: end; }
+.eq-band input {
+  margin: 0; padding: 0; width: 100%; max-width: 64px; min-width: 0; height: var(--eq-height);
+  writing-mode: vertical-lr; direction: rtl; appearance: none; touch-action: none;
+  background: linear-gradient(var(--line-strong), var(--line-strong)) center / 3px calc(100% - var(--eq-cap)) no-repeat;
+  cursor: ns-resize; border-radius: 4px;
+  --cap-paint: linear-gradient(to bottom, transparent calc(50% - 1px), var(--play-ink) calc(50% - 1px) calc(50% + 1px), transparent calc(50% + 1px)), var(--play-start);
+}
+.eq-band input::-webkit-slider-thumb {
+  appearance: none; width: var(--eq-key); height: var(--eq-cap); border: 0; border-radius: 3px;
+  background: var(--cap-paint); box-shadow: 0 1px 3px #0005;
+}
+.eq-band input::-moz-range-thumb {
+  width: var(--eq-key); height: var(--eq-cap); border: 0; border-radius: 3px;
+  background: var(--cap-paint); box-shadow: 0 1px 3px #0005;
+}
+.equaliser:has([aria-checked="false"]) .eq-bank { --play-start: var(--muted); --play-ink: var(--screen); }
+.equaliser :is(button, select, input):focus-visible { outline: 2px solid var(--play-start); outline-offset: 2px; }
+@media (max-width: 660px) {
+  .equaliser .panel-heading { display: grid; grid-template-columns: 1fr auto; gap: 5px; padding-block: 6px 10px; }
+  .eq-tools { display: contents; }
+  .eq-tools [role="switch"] { grid-area: 1 / 2; min-width: 0; justify-self: end; padding-left: 0; }
+  .eq-tools select { width: 100%; min-width: 0; font-size: 16px; }
+  .eq-tools .eq-reset { justify-content: center; gap: 5px; }
+  .equaliser h2 button { font-size: 18px; }
+  .eq-bank { --eq-height: 116px; --eq-key: clamp(17px, 5.2vw, 23px); --eq-scale: 24px; padding: 7px 5px 10px; font-size: clamp(10px, 2.95vw, 13px); }
+  .eq-scale { padding-right: 3px; font-size: 10px; }
+}
+@media (forced-colors: active) {
+  .eq-band input { appearance: auto; }
+  .eq-tools [role="switch"]::before { border: 1px solid CanvasText; }
+}
 .schedule-list { display: grid; gap: 3px; padding: 8px; }
 .schedule-row, .schedule-row[data-active] {
   display: grid; grid-template: auto auto / clamp(74px, 10.4vw, 112px) 8.6em minmax(0, 1fr); align-content: center; align-items: start;
@@ -303,8 +391,9 @@ main.shell { padding-bottom: clamp(26px, 4.6vw, 50px); }
   .station-nav a { min-width: 48px; gap: 2px; font-size: 12px; }
   .station-nav svg { width: 18px; height: 18px; }
   .receiver-heading, .panel-heading, .programme-spectrum figcaption { min-height: 41px; padding: 7px 10px; }
-  .receiver-format { gap: 4px; }
-  .receiver-format svg, .panel-heading svg { width: 16px; height: 16px; }
+  .receiver-format { gap: 4px; text-align: end; }
+  .heading-label { gap: 5px; }
+  .receiver-format svg, .heading-label > svg:first-child { width: 16px; height: 16px; }
   .player { gap: 10px; }
   .receiver-screen { gap: 8px; padding: 10px; grid-template-columns: minmax(0, 1fr) 42%; }
   .player-track-text [aria-live] { gap: 4px; }
@@ -317,7 +406,6 @@ main.shell { padding-bottom: clamp(26px, 4.6vw, 50px); }
   .spectrum-channel + .spectrum-channel { margin-top: 5px; }
   .spectrum-scale { margin-left: calc(var(--label-width) + 4px); }
   .station-grid { margin-top: 12px; }
-  .panel-heading h2 { gap: 5px; }
   .schedule-list { padding: 5px; }
   .schedule-row, .schedule-row[data-active] { grid-template: auto auto auto / 52px minmax(0, 1fr); min-height: 65px; gap: 3px 9px; padding: 8px 6px; }
   .show-artwork { grid-area: 1 / 1 / 4; }
@@ -407,4 +495,11 @@ main.shell { padding-bottom: clamp(26px, 4.6vw, 50px); }
   .programme-spectrum figcaption { gap: 6px; }
   .programme-spectrum .spectrum-range { text-align: end; }
   .spectrum-fullscreen { width: 30px; height: 32px; }
+}
+@media (max-width: 440px) {
+  .programme-spectrum:not(.spectrum-expanded) figcaption {
+    display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 2px 6px; text-align: end;
+  }
+  .programme-spectrum:not(.spectrum-expanded) #spectrum-title { grid-row: 1 / 3; text-align: start; }
+  .programme-spectrum:not(.spectrum-expanded) .spectrum-fullscreen { grid-area: 1 / 3 / 3; }
 }

@@ -1,7 +1,8 @@
 const notice = document.querySelector('[data-new-unlocks]');
 const messages = new Map([
   ['balance', 'Speaker balance unlocked'],
-  ['bonus-themes', 'Themes unlocked · L8Nite, Tech and Sea Glass']
+  ['bonus-themes', 'Themes unlocked · L8Nite, Tech and Sea Glass'],
+  ['equaliser', 'Graphic equaliser unlocked']
 ]);
 const unlocks = (notice?.dataset.newUnlocks || '').split(' ').filter(key => messages.has(key));
 
