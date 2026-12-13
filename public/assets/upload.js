@@ -1,4 +1,4 @@
-import { checkSession, transmitEndpoint } from './transmit-api.js';
+import { checkSession, transmitEndpoint } from './transmit-api.js?v=studio-guard';
 
 export function uploadTrack(file, mediaType, onProgress) {
   return new Promise((resolve, reject) => {

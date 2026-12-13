@@ -5,10 +5,15 @@ export function transmitEndpoint(path) {
 }
 
 export function checkSession(status) {
-  if (status === 401) {
-    window.location.replace(dashboardPath + window.location.hash);
-    throw new Error('Your session expired. Sign in again.');
+  if (status !== 401) return;
+  // Multiple status, telemetry and audio requests can expire together.
+  // A same-document hash navigation leaves the old dashboard mounted.
+  if (!window.l8niteSessionExpired) {
+    window.l8niteSessionExpired = true;
+    window.dispatchEvent(new Event('l8nite:session-expired'));
+    window.location.reload();
   }
+  throw new Error('Your session expired. Sign in again.');
 }
 
 export async function transmitRequest(path, { timeoutMs = 10000, ...options } = {}) {
@@ -31,12 +36,19 @@ export async function transmitRequest(path, { timeoutMs = 10000, ...options } = 
 
 export function confirmOperation(title, message, action) {
   const dialog = document.querySelector('[data-operation-dialog]');
+  // A delayed second result must not overwrite an open Stop confirmation
+  // or resolve both actions with a single click. close is queued by the UA.
+  if (dialog.open || dialog.dataset.confirming) return Promise.resolve(false);
+  dialog.dataset.confirming = 'true';
   dialog.querySelector('[data-operation-title]').textContent = title;
   dialog.querySelector('[data-operation-message]').textContent = message;
   dialog.querySelector('[data-operation-confirm]').textContent = action;
   dialog.returnValue = 'cancel';
   dialog.showModal();
   return new Promise((resolve) => {
-    dialog.addEventListener('close', () => resolve(dialog.returnValue === 'confirm'), { once: true });
+    dialog.addEventListener('close', () => {
+      delete dialog.dataset.confirming;
+      resolve(dialog.returnValue === 'confirm');
+    }, { once: true });
   });
 }

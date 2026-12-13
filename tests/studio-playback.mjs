@@ -193,10 +193,10 @@ test('a live microphone keeps sending frames across a failed status poll and end
     '<script type="module" src="/assets/transmit.js"></script>';
   let state = 'on-air', revoked = false, rejectedFrames = 0;
   const frames = new Map(), ended = [];
-  const page = await fixture(t, html, async (request, response, path) => {
+  const page = await fixture(t, '', async (request, response, path) => {
     if (path === '/transmit/status') return response.writeHead(state === 'error' ? 503 : 200).end(JSON.stringify(
       { state, microphoneAvailable: true, transmitter: state === 'off-air' ? 'disabled' : 'enabled', source: 'rotation' }));
-    if (path === '/transmit') return response.writeHead(200, { 'Content-Type': 'text/html' }).end('Sign in');
+    if (path === '/transmit') return response.writeHead(200, { 'Content-Type': 'text/html' }).end(revoked ? 'Sign in' : html);
     if (path === '/transmit/microphone') {
       const id = request.headers['x-talk-id'];
       if (request.method === 'POST') frames.set(id, 0);
@@ -213,6 +213,7 @@ test('a live microphone keeps sending frames across a failed status poll and end
     }
     return response.writeHead(204).end();
   }, true);
+  await page.goto(new URL('/transmit', page.url()).href);
   await page.locator('[data-mic-enable]').click();
   await page.waitForFunction(() => document.querySelector('[data-mic-state]').textContent === 'Ready', null, { timeout: 8000 })
     .catch(async error => { t.diagnostic(await page.locator('[data-mic-feedback]').textContent()); throw error; });
@@ -253,9 +254,8 @@ test('a live microphone keeps sending frames across a failed status poll and end
   await page.waitForFunction(() => document.querySelector('[data-mic-state]').textContent === 'Ready');
   await talk.focus();
   const third = await press();
-  const redirected = page.waitForURL('**/transmit');
   revoked = true;
-  await redirected;
+  await page.getByText('Sign in', { exact: true }).waitFor();
   await delay(500); // More than three capture intervals after the rejected frame.
   assert.ok(frames.get(third) > 0);
   assert.equal(rejectedFrames, 1);
@@ -298,4 +298,303 @@ test('a studio skip with a lost response becomes a status check across a reload'
   assert.equal(actions.at(-1).action, 'skip-status');
   assert.equal(new Set(actions.map(row => row.operationId)).size, 1);
   assert.equal(advances, 1, 'transport retries and the operator status check must never advance a second track');
+});
+
+async function simulateDevices(page, initiallyMuted = false) {
+  await page.evaluate(async muted => {
+    const audio = new AudioContext({sampleRate: 48000});
+    await audio.resume();
+    window.tracks = [];
+    const devices = navigator.mediaDevices;
+    devices.enumerateDevices = async () => ['A', 'B'].map(deviceId => ({deviceId, kind: 'audioinput', label: 'USB ' + deviceId}));
+    devices.getUserMedia = async () => {
+      const destination = audio.createMediaStreamDestination();
+      const silent = audio.createConstantSource();
+      silent.offset.value = 0;
+      silent.connect(destination);
+      silent.start();
+      const track = destination.stream.getAudioTracks()[0];
+      Object.defineProperty(track, 'muted', {writable: true, value: muted && !tracks.length});
+      tracks.push(track);
+      return destination.stream;
+    };
+    window.muteInput = (index, muted) => {
+      const track = tracks[index];
+      track.muted = muted;
+      track.dispatchEvent(new Event(muted ? 'mute' : 'unmute'));
+    };
+  }, initiallyMuted);
+}
+
+test('AUX confirms handover after the first PCM acknowledgement and handles device mutes separately from silence', options, async t => {
+  const dashboard = await readFile(new URL('../admin/dashboard.html', import.meta.url), 'utf8');
+  const html = dashboard.replace(/<link\b[^>]+>|<script\b[^>]*><\/script>/g, '') +
+    '<script type="module" src="/assets/transmit.js"></script>';
+  let source = 'rotation', acknowledge;
+  const requests = [];
+  const page = await fixture(t, html, async (request, response, path) => {
+    if (path === '/transmit/status') return response.end(JSON.stringify({
+      transmitter: 'enabled', state: 'on-air', source, lineInAvailable: true, microphoneAvailable: true,
+    }));
+    if (path === '/transmit/line-in' || path === '/transmit/microphone') {
+      const action = path.split('/').pop() + ' ' + request.method;
+      if (request.method === 'PUT') {
+        const chunks = [];
+        for await (const bytes of request) chunks.push(bytes);
+        const pcm = Buffer.concat(chunks);
+        assert.ok(pcm.length && pcm.every(value => value === 0), 'intentional silent frames are valid');
+      }
+      requests.push(action);
+      if (action === 'line-in PUT' && !acknowledge) {
+        acknowledge = () => response.end('{}');
+        return;
+      }
+      return response.end('{}');
+    }
+    response.writeHead(204).end();
+  });
+  page.setDefaultTimeout(7000);
+  await simulateDevices(page, true);
+  const picker = page.locator('[data-pc-device]');
+  const take = page.locator('[data-pc-take]');
+  const current = page.locator('[data-pc-current]');
+  const waitText = (selector, content) => page.waitForFunction(([target, value]) =>
+    document.querySelector(target).textContent.includes(value), [selector, content]);
+  const waitMethod = method => page.waitForRequest(req => req.method() === method && /\/(line-in|microphone)$/.test(req.url()));
+  await page.locator('[data-pc-detect]').click();
+  await picker.selectOption('A');
+  await take.click();
+  await waitText('[data-pc-feedback]', 'Waiting');
+  assert.deepEqual(requests, [], 'no claim while initially muted');
+  const first = waitMethod('PUT');
+  await page.evaluate(() => muteInput(0, false));
+  await first;
+  assert.match(await current.innerText(), /Connecting.*Scheduled playback/);
+  assert.ok(acknowledge);
+  acknowledge();
+  await waitText('[data-pc-current]', 'Scheduled playback');
+  assert.match(await current.innerText(), /Sending USB A/);
+  source = 'studio';
+  await waitText('[data-pc-current]', 'Live encoder on air');
+  await page.evaluate(() => muteInput(0, true));
+  await waitText('[data-pc-feedback]', 'Device muted');
+  await delay(90);
+  const count = requests.length;
+  await delay(250);
+  assert.equal(requests.length, count, 'no silent keepalives from a muted device');
+  const recovered = waitMethod('PUT');
+  await page.evaluate(() => muteInput(0, false));
+  await recovered;
+  await picker.selectOption('B');
+  await page.evaluate(() => muteInput(0, true));
+  await take.click();
+  await waitText('[data-pc-current]', 'Sending USB B');
+  await delay(1100);
+  assert.equal(requests.filter(action => action === 'line-in POST').length, 1);
+  assert.ok(!requests.includes('line-in DELETE'), 'old mute timer was cancelled during a switch');
+  const released = waitMethod('DELETE');
+  await page.evaluate(() => muteInput(1, true));
+  await released;
+  assert.match(await current.innerText(), /Live encoder on air/, 'transmitter can still be draining buffered samples');
+  source = 'rotation';
+  await waitText('[data-pc-current]', 'Scheduled playback');
+  assert.equal(await page.evaluate(() => tracks[1].readyState), 'ended');
+  await take.click();
+  await waitText('[data-pc-current]', 'Sending USB B');
+  const unplugged = waitMethod('DELETE');
+  await page.evaluate(() => tracks[2].dispatchEvent(new Event('ended')));
+  await unplugged;
+  await waitText('[data-pc-feedback]', 'disconnected');
+
+  await page.locator('[data-mic-enable]').click();
+  await waitText('[data-mic-state]', 'Ready');
+  const talk = page.locator('[data-mic-talk]');
+  await talk.focus();
+  const spoken = waitMethod('PUT');
+  await page.keyboard.down('Space');
+  await spoken;
+  await page.evaluate(() => muteInput(3, true));
+  await waitText('[data-mic-state]', 'Muted');
+  const resumed = waitMethod('PUT');
+  await page.evaluate(() => muteInput(3, false));
+  await resumed;
+  const stopped = waitMethod('DELETE');
+  await page.evaluate(() => muteInput(3, true));
+  await stopped;
+  await waitText('[data-mic-state]', 'Off');
+  await page.keyboard.up('Space');
+  assert.equal(await page.evaluate(() => document.querySelector('[data-monitor-audio]').muted), false);
+});
+
+test('track artwork backs off, caps retries, and ignores a superseded response', options, async t => {
+  const cover = await readFile(new URL('station-cover.jpg', assets));
+  const hits = new Map();
+  let finishOld;
+  const page = await fixture(t, '<img hidden alt="">', async (_, response, path) => {
+    const count = (hits.get(path) ?? 0) + 1;
+    hits.set(path, count);
+    if (path === '/delayed') { finishOld = () => response.writeHead(404).end(); return; }
+    if (path === '/missing') return response.writeHead(404).end();
+    if (path === '/retry' && count === 1) return response.writeHead(503).end();
+    response.writeHead(200, {'Content-Type': 'image/jpeg'}).end(cover);
+  });
+  await page.clock.install();
+  await page.evaluate(async () => {
+    const { mountTrackArtwork } = await import('/assets/track-artwork.js');
+    window.cover = document.querySelector('img');
+    window.show = mountTrackArtwork(window.cover);
+    window.show('/retry');
+  });
+  const failed = () => page.waitForFunction(() => window.cover.hidden && !window.cover.hasAttribute('src'));
+  await failed();
+  await page.clock.fastForward(1000);
+  await page.waitForFunction(() => !window.cover.hidden);
+  assert.equal(hits.get('/retry'), 2);
+  await page.evaluate(() => window.show('/missing'));
+  await failed();
+  for (const wait of [1000, 3000, 7000]) {
+    await page.clock.fastForward(wait);
+    await failed();
+  }
+  await page.evaluate(() => window.show('/missing'));
+  await page.clock.fastForward(60000);
+  assert.equal(hits.get('/missing'), 4);
+  const older = page.waitForRequest(req => req.url().endsWith('/delayed'));
+  await page.evaluate(() => window.show('/delayed'));
+  await older;
+  await page.evaluate(() => window.show('/current'));
+  await page.waitForFunction(() => !window.cover.hidden);
+  finishOld();
+  await page.clock.fastForward(60000);
+  assert.equal(await page.locator('img').getAttribute('src'), '/current');
+  assert.equal(await page.locator('img').isVisible(), true);
+});
+
+async function sessionFixture(t) {
+  const dashboard = await readFile(new URL('../admin/dashboard.html', import.meta.url), 'utf8');
+  const html = dashboard.replace(/<link\b[^>]+>|<script\b[^>]*><\/script>/g, '') +
+    '<script type="module" src="/assets/transmit.js"></script>';
+  const session = { documents: 0, logouts: 0, signedIn: true, pending: [], releases: [], status: {} };
+  const page = await fixture(t, '', async (request, response, path) => {
+    if (path === '/transmit') {
+      session.documents++;
+      return response.writeHead(200, { 'Content-Type': 'text/html', 'Cache-Control': 'no-store' })
+        .end(session.signedIn ? html : '<h1>Login</h1>');
+    }
+    if (path === '/transmit/status') {
+      response.end(JSON.stringify({ state: 'on-air', transmitter: 'enabled', source: 'studio',
+        lineInAvailable: true, microphoneAvailable: true, ...session.status }));
+      delete session.status.clock;
+      return;
+    }
+    if (path === '/transmit/line-in' || path === '/transmit/microphone') {
+      if (request.method === 'DELETE') session.releases.push(path);
+      request.resume();
+      return response.end('{}');
+    }
+    if (path === '/transmit/logout' && request.method === 'POST') {
+      session.logouts++;
+      session.signedIn = false;
+      return response.writeHead(303, { Location: '/transmit' }).end();
+    }
+    if (path.includes('/transmit/expired-')) {
+      session.pending.push(response);
+      // Deliver three real 401 responses together while audio is still in flight.
+      if (session.pending.length === 3) {
+        session.signedIn = false;
+        for (const reply of session.pending) reply.writeHead(401).end('{}');
+      }
+      return;
+    }
+    response.writeHead(404).end();
+  });
+  page.setDefaultTimeout(8000);
+  return { session, page, url: new URL('/transmit', page.url()).href };
+}
+
+for (const hash of ['', '#transmit', '#library']) {
+  test('parallel 401s release both browser inputs and reload /transmit' + hash + ' once', options, async t => {
+    const { session, page, url } = await sessionFixture(t);
+    await page.goto(url + hash);
+    await simulateDevices(page);
+    await page.locator('[data-pc-detect]').click();
+    await page.locator('[data-pc-device]').selectOption('A');
+    const active = path => page.waitForResponse(res => res.url().endsWith(path) && res.request().method() === 'PUT');
+    const aux = active('/line-in');
+    await page.locator('[data-pc-take]').click();
+    await aux;
+    await page.locator('[data-mic-enable]').click();
+    await page.waitForFunction(() => document.querySelector('[data-mic-state]').textContent === 'Ready');
+    await page.locator('[data-mic-talk]').focus();
+    const mic = active('/microphone');
+    await page.keyboard.down('Space');
+    await mic;
+    assert.deepEqual(await page.evaluate(() => window.tracks.map(t => t.readyState)), ['live', 'live']);
+    await page.evaluate(async () => {
+      const { transmitRequest } = await import('/assets/transmit-api.js');
+      window.addEventListener('l8nite:session-expired', () => {
+        // Capture state synchronously, before unloading could stop the devices by itself.
+        sessionStorage.count = Number(sessionStorage.count || 0) + 1;
+        sessionStorage.tracks = JSON.stringify(window.tracks.map(t => t.readyState));
+        sessionStorage.talk = document.querySelector('[data-mic-talk]').getAttribute('aria-pressed');
+      });
+      void Promise.allSettled([1, 2, 3].map(n => transmitRequest('expired-' + n)));
+    });
+    await page.getByRole('heading', { name: 'Login' }).waitFor();
+    await page.keyboard.up('Space');
+    await delay(250);
+    assert.equal(session.documents, 2);
+    assert.equal(session.pending.length, 3);
+    assert.equal(page.url(), url + hash);
+    assert.deepEqual(await page.evaluate(() => [sessionStorage.count, JSON.parse(sessionStorage.tracks), sessionStorage.talk]),
+      ['1', ['ended', 'ended'], 'false']);
+    assert.deepEqual(session.releases.sort(), ['/transmit/line-in', '/transmit/microphone']);
+  });
+}
+
+for (const renew of [false, true]) {
+  test('station time warns before expiry and ' + (renew ? 'offers a fresh login' : 'returns to login at the deadline'), options, async t => {
+    const { page, session, url } = await sessionFixture(t);
+    const station = Date.UTC(2026, 11, 13);
+    // A wrong local wall clock must not expire a healthy studio session.
+    await page.clock.install({ time: new Date(station + 43200000) });
+    session.status = { clock: {unixMs: station, processingMs: 0}, sessionExpiresAt: station + 660000 };
+    await page.goto(url + '#transmit');
+    const warning = page.locator('[data-session-warning]');
+    const remaining = page.locator('[data-session-remaining]');
+    await remaining.waitFor();
+    assert.match(await remaining.innerText(), /11 min/);
+    assert.equal(await warning.isVisible(), false);
+    await page.clock.fastForward(65000);
+    await warning.waitFor();
+    assert.match(await warning.innerText(), /10 min/);
+    if (renew) {
+      await warning.getByRole('button', { name: 'Sign in again' }).click();
+    } else {
+      await page.clock.fastForward(540000);
+      assert.match(await warning.innerText(), /less than a minute/);
+      assert.equal(session.documents, 1);
+      session.signedIn = false;
+      await page.clock.fastForward(56000);
+    }
+    await page.getByRole('heading', { name: 'Login' }).waitFor();
+    assert.equal(session.documents, 2);
+    assert.equal(session.logouts, Number(renew));
+  });
+}
+
+test('overlapping confirmations cannot replace a Stop prompt or confirm two actions', options, async t => {
+  const dashboard = await readFile(new URL('../admin/dashboard.html', import.meta.url), 'utf8');
+  const html = dashboard.replace(/<link\b[^>]+>|<script\b[^>]*><\/script>/g, '');
+  const page = await fixture(t, html, (req, res) => res.writeHead(404).end());
+  const result = await page.evaluate(async () => {
+    const { confirmOperation } = await import('/assets/transmit-api.js?v=studio-guard');
+    const first = confirmOperation('Stop broadcasting?', 'Disconnect listeners?', 'Stop broadcast');
+    const second = confirmOperation('Level outcome unknown', 'Check the level.', 'Clear this request');
+    const title = document.querySelector('[data-operation-title]').textContent;
+    document.querySelector('[data-operation-dialog]').close('confirm');
+    const third = confirmOperation('Another prompt', '', 'Remove');
+    return [title, await first, await second, await third];
+  });
+  assert.deepEqual(result, ['Stop broadcasting?', true, false, false]);
 });

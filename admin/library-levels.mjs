@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { promisify } from 'node:util';
-import { audioDemuxer, audioFileFingerprint } from './audio-tags.mjs';
+import { audioDemuxer, audioFileFingerprint, checkSamples, countSamples } from './audio-tags.mjs';
 
 const run = promisify(execFile);
 export const levelLimits = { loudness: -14, truePeak: -1 };
@@ -12,13 +12,24 @@ export async function measureLevels(path) {
   const demuxer = audioDemuxer(path);
   const input = ['-protocol_whitelist', 'file', '-f', demuxer];
   if (demuxer === 'mov') input.push('-enable_drefs', '0');
+  let expected;
+  if (demuxer === 'flac') {
+    // Native FLAC duration ticks are samples. Use these even for recordings
+    // added before the full upload validation was introduced.
+    const probe = await run(process.env.L8NITE_FFPROBE || 'ffprobe', [
+      '-v', 'error', ...input, '-select_streams', 'a:0', '-show_entries', 'stream=duration_ts', '-of', 'json', path,
+    ], { timeout: 10000, maxBuffer: 65536, windowsHide: true });
+    expected = JSON.parse(probe.stdout).streams?.[0]?.duration_ts;
+  }
   const ffmpeg = process.env.L8NITE_FFMPEG || 'ffmpeg';
   const args = ['-nostdin', '-hide_banner', '-nostats', '-v', 'info', '-xerror',
+    '-abort_on', 'empty_output', '-err_detect', 'crccheck+explode',
     '-threads', '1', '-filter_threads', '1', ...input, '-i', path, '-map', '0:a:0', '-map_metadata', '-1',
-    '-af', 'ebur128=peak=true:framelog=verbose', '-f', 'null', '-'];
+    '-af', 'ebur128=peak=true:framelog=verbose', ...countSamples];
   const lowPriority = process.platform === 'linux';
-  const { stderr } = await run(lowPriority ? 'nice' : ffmpeg, lowPriority ? ['-n', '15', ffmpeg, ...args] : args,
+  const { stdout, stderr } = await run(lowPriority ? 'nice' : ffmpeg, lowPriority ? ['-n', '15', ffmpeg, ...args] : args,
     { timeout: 2 * 60 * 60_000, maxBuffer: 1024 * 1024, windowsHide: true });
+  checkSamples(stdout, expected);
   const summary = stderr.slice(stderr.lastIndexOf('Summary:'));
   const integrated = /Integrated loudness:\s*I:\s*(-?\d+\.\d+|-inf) LUFS/.exec(summary);
   const peak = /True peak:\s*Peak:\s*(-?\d+\.\d+|-inf) dBFS/.exec(summary);
@@ -40,7 +51,7 @@ export function createLibraryLevels(libraryPath, cacheFile, fileInfo) {
   async function load() {
     try {
       const cache = JSON.parse(await readFile(cacheFile, 'utf8'));
-      if (cache.version === 1) {
+      if (cache.version === 2) {
         for (const [id, row] of Object.entries(cache.tracks)) {
           if (typeof row?.source === 'string' && (Number.isFinite(row.failedAt) ||
             [row.loudness, row.truePeak].every(n => n === null || Number.isFinite(n)))) results.set(id, row);
@@ -61,7 +72,7 @@ export function createLibraryLevels(libraryPath, cacheFile, fileInfo) {
       const temp = cacheFile + '.' + randomUUID();
       try {
         await mkdir(dirname(cacheFile), { recursive: true, mode: 0o700 });
-        await writeFile(temp, JSON.stringify({ version: 1, tracks: Object.fromEntries(results) }), { mode: 0o600, flag: 'wx' });
+        await writeFile(temp, JSON.stringify({ version: 2, tracks: Object.fromEntries(results) }), { mode: 0o600, flag: 'wx' });
         await rename(temp, cacheFile);
       } catch (error) {
         dirty = true;

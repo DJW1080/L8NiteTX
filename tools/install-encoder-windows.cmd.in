@@ -1,0 +1,128 @@
+@echo off
+setlocal EnableExtensions DisableDelayedExpansion
+title L8Nite TX line-in encoder setup
+echo Checking Windows version...
+powershell.exe -NoProfile -Command "$os = Get-CimInstance Win32_OperatingSystem -ErrorAction Stop; if ($os.ProductType -ne 1 -or [int]$os.BuildNumber -lt 22000 -or $os.Caption -notmatch 'Windows 11') { exit 1 }"
+if errorlevel 1 (
+    echo This installer requires Windows 11.
+    goto failed
+)
+
+set "appDir=%LOCALAPPDATA%\L8Nite TX\Encoder"
+set "PATH=%PATH%;%LOCALAPPDATA%\Microsoft\WinGet\Links;%SystemRoot%\System32\OpenSSH"
+call :findPython
+if not defined pythonExe (
+    call :installPackage Python.Python.3.12
+    call :refreshPath
+    call :findPython
+)
+if not defined pythonExe (
+    echo Python 3.8 or newer was not found after installation. Reopen this installer.
+    goto failed
+)
+
+call :findFFmpeg
+if not defined ffmpegExe (
+    call :installPackage Gyan.FFmpeg
+    call :refreshPath
+    call :findFFmpeg
+)
+if not defined ffmpegExe (
+    echo No FFmpeg with DirectShow recording and libmp3lame encoding was found after setup.
+    goto failed
+)
+
+call :findSSH
+if not defined sshExe (
+    echo Installing the Windows OpenSSH Client. Windows will request administrator permission.
+    powershell.exe -NoProfile -Command "$ErrorActionPreference='Stop'; $p = Start-Process powershell.exe -Verb RunAs -ArgumentList '-NoProfile -Command Add-WindowsCapability -Online -Name OpenSSH.Client~~~~0.0.1.0 -ErrorAction Stop' -Wait -PassThru; exit $p.ExitCode"
+    if errorlevel 1 goto failed
+    call :findSSH
+    if not defined sshExe (
+        echo OpenSSH Client needs a new session. Reopen this installer after installing OpenSSH Client.
+        goto failed
+    )
+)
+
+echo Installing the station encoder and creating your Start menu shortcut...
+set "installerFile=%~f0"
+powershell.exe -NoProfile -Command ^
+    "$ErrorActionPreference='Stop';" ^
+    "$app=$env:appDir; $tmp=Join-Path $env:TEMP ([Guid]::NewGuid());" ^
+    "$null=New-Item -Path $tmp -ItemType Directory;" ^
+    "try {" ^
+    "  foreach($name in 'launch-line-in.py','line-in-encoder.py') {" ^
+    "    $dest=Join-Path $tmp $name; $prefix=':: '+$name+' ';" ^
+    "    $lines=@([IO.File]::ReadAllLines($env:installerFile) | Where-Object {$_.StartsWith($prefix)} | ForEach-Object {$_.Substring($prefix.Length)});" ^
+    "    if(!$lines.Count){throw 'Incomplete installer download.'}; [IO.File]::WriteAllText($dest, ($lines -join [char]10)+[char]10);" ^
+    "    & $env:pythonExe -m py_compile $dest; if($LASTEXITCODE -ne 0){throw 'Bundled encoder failed validation.'}" ^
+    "  }" ^
+    "  $null=New-Item $app -ItemType Directory -Force;" ^
+    "  foreach($name in 'launch-line-in.py','line-in-encoder.py'){Copy-Item -LiteralPath (Join-Path $tmp $name) -Destination (Join-Path $app $name) -Force}" ^
+    "  $tools=@{ffmpeg=$env:ffmpegExe; ssh=$env:sshExe} | ConvertTo-Json;" ^
+    "  [IO.File]::WriteAllText((Join-Path $app 'windows-tools.json'),$tools);" ^
+    "  $shell=New-Object -ComObject WScript.Shell; $shortcut=$shell.CreateShortcut((Join-Path ([Environment]::GetFolderPath('Programs')) 'L8Nite TX Line-In Encoder.lnk'));" ^
+    "  $shortcut.TargetPath=$env:pythonExe; $shortcut.Arguments=[string][char]34+(Join-Path $app 'launch-line-in.py')+[char]34; $shortcut.WorkingDirectory=$app; $shortcut.Save();" ^
+    "} finally {Remove-Item -LiteralPath $tmp -Recurse -Force}"
+if errorlevel 1 goto failed
+echo Installed. Open L8Nite TX Line-In Encoder from the Start menu.
+pause
+exit /b 0
+
+:findPython
+set "pythonExe="
+rem Discover the real interpreter so the Start menu shortcut opens its console directly.
+for /f "delims=" %%P in ('py.exe -3 -c "import sys; print(sys.executable) if sys.version_info[:2] >= (3,8) else None" 2^>nul') do if exist "%%P" set "pythonExe=%%P"
+if defined pythonExe exit /b 0
+if exist "%LOCALAPPDATA%\Programs\Python\Python312\python.exe" (
+    set "pythonExe=%LOCALAPPDATA%\Programs\Python\Python312\python.exe"
+    exit /b 0
+)
+for /f "delims=" %%P in ('where.exe python.exe 2^>nul ^| findstr /v /i "\\WindowsApps\\"') do if not defined pythonExe (
+    "%%P" -c "import sys; sys.exit(sys.version_info[:2] < (3,8))" 2>nul
+    if not errorlevel 1 set "pythonExe=%%P"
+)
+exit /b 0
+
+:findFFmpeg
+rem A different FFmpeg earlier on PATH may lack the DirectShow capture device.
+set "ffmpegExe="
+for /f "delims=" %%P in ('where.exe $PATH:ffmpeg.exe 2^>nul') do if not defined ffmpegExe (
+    set "candidate=%%P"
+    call :checkFFmpeg
+)
+exit /b 0
+
+:checkFFmpeg
+"%candidate%" -hide_banner -devices 2>nul | findstr /c:" dshow " >nul
+if errorlevel 1 exit /b 1
+"%candidate%" -hide_banner -encoders 2>nul | findstr /c:" libmp3lame " >nul
+if errorlevel 1 exit /b 1
+set "ffmpegExe=%candidate%"
+exit /b 0
+
+:findSSH
+set "sshExe="
+if exist "%SystemRoot%\System32\OpenSSH\ssh.exe" set "sshExe=%SystemRoot%\System32\OpenSSH\ssh.exe"
+for /f "delims=" %%P in ('where.exe $PATH:ssh.exe 2^>nul') do if not defined sshExe set "sshExe=%%P"
+exit /b 0
+
+:refreshPath
+rem WinGet can change the registered PATH without updating this installer process.
+for /f "delims=" %%P in ('powershell.exe -NoProfile -Command "[Environment]::ExpandEnvironmentVariables([Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [Environment]::GetEnvironmentVariable('Path','User'))"') do set "PATH=%PATH%;%%P"
+exit /b 0
+
+:installPackage
+where.exe /q winget.exe
+if errorlevel 1 (
+    echo Windows App Installer ^(winget^) is needed to install %1. Install App Installer from the Microsoft Store and reopen setup.
+    exit /b 1
+)
+echo Installing %1 with Windows Package Manager...
+winget.exe install --exact --id %1 --source winget --scope user
+exit /b %errorlevel%
+
+:failed
+echo Setup did not complete. Review the message above.
+pause
+exit /b 1

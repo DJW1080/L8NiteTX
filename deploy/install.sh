@@ -126,18 +126,55 @@ verify_public_pages() {
 }
 
 # The install lock also serialises journal publication and recovery.
+hold_studio() {
+    # An unprivileged stat of the journal directory reveals no contents.
+    # Its atomic rename at commit also releases the studio across power loss.
+    if [ ! -L "$config/update-pending" ]; then
+        ln -s -- "$journal" "$config/update-pending" || return 1
+        sync -f "$config" || return 1
+    fi
+    [ "$(readlink -- "$config/update-pending")" = "$journal" ] &&
+        runuser -u l8nite-admin -- /usr/bin/test -d "$config/update-pending"
+}
+
+clear_studio_hold() {
+    [ -n "${config:-}" ] && [ -L "$config/update-pending" ] || return 0
+    [ "$(readlink -- "$config/update-pending")" = "$journal" ] || return 1
+    dropin=$system_units/l8nite-admin.service.d/l8nite-recovery.conf
+    if [ -f "$dropin" ]; then
+        rm -- "$dropin" || return 1
+        systemctl daemon-reload || return 1
+    fi
+    rm -f -- "$config/recovery-studio.mjs" "$config/update-pending" || return 1
+    sync -f "$config"
+}
+
+guard_legacy_studio() {
+    # On the first upgrade, the previous release does not observe the marker.
+    # Use the old release's own HTTP handler without its background tasks.
+    previous_server="$journal/previous$admin/server.mjs"
+    if [ -f "$previous_server" ] && ! grep -Fq '/etc/l8nite-tx/update-pending' "$previous_server" &&
+        grep -Fq 'export function createAdminHandler' "$previous_server"; then
+        install -m 0644 "$project/deploy/recovery-studio.mjs" "$config/recovery-studio.mjs" || return 1
+        printf '%s\n' '[Service]' 'ExecStart=' 'ExecStart=/usr/bin/node /etc/l8nite-tx/recovery-studio.mjs' > "$scratch/recovery.conf" || return 1
+        install -D -m 0644 "$scratch/recovery.conf" "$system_units/l8nite-admin.service.d/l8nite-recovery.conf" || return 1
+        sync || return 1
+    fi
+}
+
 retire_journal() {
     # Commit the installed/restored files on every affected filesystem before
     # unpublishing the rollback record. Never delete a still-published snapshot.
     sync || return 1
     mv -T -- "$journal" "$journal.retired" || return 1
     sync -f "$(dirname -- "$journal")" || return 1
+    clear_studio_hold || return 1
     rm -rf -- "$journal.retired" || printf 'Old snapshot cleanup deferred until the next update.\n' >&2
 }
 
 save_full_journal() {
-    expected_state=$(python3 -I "$project/deploy/check-feed.py" preflight) ||
-        fail 'The pre-update station state is unknown. Check Icecast and Liquidsoap before switching this release.'
+    expected_state=$(python3 -I "$project/deploy/check-feed.py" safe-to-restart) ||
+        fail 'Full update deferred. Return live AUX or DJ input to the playlist and confirm the station state before retrying.'
     mkdir -p -- "$(dirname -- "$journal")"
     mkdir -m 0700 -- "$journal.preparing"
     printf '%s %s %s\n' "$deployment" "$existing_nginx" "$station_host" > "$journal.preparing/target"
@@ -167,6 +204,15 @@ save_full_journal() {
     rollback_ready=true
 }
 
+guard_source_before_restart() {
+    [ "$rollback_ready" = true ] || return 0
+    if ! current_state=$(python3 -I "$project/deploy/check-feed.py" safe-to-restart) ||
+        [ "$current_state" != "$expected_state" ]; then
+        restart_deferred=true
+        fail 'Full update deferred. The broadcast changed or a safe restart could not be confirmed. The transmitter will stay running.'
+    fi
+}
+
 restore_install() {
     printf 'Restoring the previous station files and service states.\n' >&2
     python3 -I "$project/deploy/update-state.py" verify "$journal/previous" || return 1
@@ -181,8 +227,10 @@ restore_install() {
             systemctl disable "$service.service" || :
         fi
     done
-    if [ -d "$journal/playlist-state" ]; then
+    if [ -d "$journal/playlist-state" ] || { [ -n "${config:-}" ] && [ -d "$config/update-pending" ]; }; then
         systemctl stop l8nite-admin.service || return 1
+        hold_studio || return 1
+        guard_legacy_studio || return 1
     fi
     python3 -I "$project/deploy/update-state.py" restore-verified "$journal/previous" || return 1
     if [ -d "$journal/playlist-state" ]; then
@@ -215,6 +263,9 @@ restore_install() {
     done
     origin=$(cat "$journal/origin") || return 1
     expected_state=$(cat "$journal/state") || return 1
+    # If an operator switched sources during staging, keep that broadcast.
+    # Verify the restored release against the current state, including live input.
+    if [ "${restart_deferred:-false}" = true ]; then expected_state=fresh; fi
     printf 'Checking the restored listener at %s.\n' "$origin" >&2
     python3 -I "$project/deploy/check-feed.py" verify "$origin" "$expected_state" --previous || return 1
     if [ -f "$journal/check-studio" ]; then
@@ -261,6 +312,8 @@ resume_install() {
         restore_install || fail "Interrupted update recovery failed. Snapshot retained at $journal."
         touched_services=
         enablement_changes=
+    else
+        clear_studio_hold || fail 'Could not clean up the previous studio update marker.'
     fi
 }
 
@@ -685,17 +738,31 @@ if [ "$deployment" = srv ]; then
 fi
 if [ -f "$library/playlists/saved.json" ] || [ -f "$library/playlists/active.json" ]; then
     runuser -u l8nite-admin -- /usr/bin/node "$admin/migrate-playlists.mjs" --check
+fi
+if [ "$rollback_ready" = true ] || [ -f "$library/playlists/saved.json" ] || [ -f "$library/playlists/active.json" ]; then
+    if [ "$rollback_ready" = true ]; then
+        # Refuse an inaccessible guard before suspending the existing studio.
+        runuser -u l8nite-admin -- /usr/bin/test -d "$journal" ||
+            fail 'The studio cannot see the recovery journal. Check directory traversal to /var/backups.'
+        for reserved in "$config/update-pending" "$config/recovery-studio.mjs" "$system_units/l8nite-admin.service.d/l8nite-recovery.conf"; do
+            if [ -e "$reserved" ] || [ -L "$reserved" ]; then fail "Unexpected existing recovery file: $reserved"; fi
+        done
+    fi
     if systemctl is-active --quiet l8nite-admin.service; then
+        # Browser AUX streams through the admin service.
+        guard_source_before_restart
         touched_services=l8nite-admin
         systemctl stop l8nite-admin.service
     fi
     if [ "$rollback_ready" = true ]; then
-        python3 -I "$project/deploy/update-state.py" save-files "$journal/playlist-state.preparing" \
-            "$library/playlists/saved.json" "$library/playlists/active.json"
+        hold_studio || fail 'The studio could not see the recovery marker. Check directory traversal to /var/backups.'
+        python3 -I "$project/deploy/update-state.py" save-playlists "$journal/playlist-state.preparing" "$library/playlists"
         sync -f "$journal"
         mv -T -- "$journal/playlist-state.preparing" "$journal/playlist-state"
         sync -f "$journal"
     fi
+fi
+if [ -f "$library/playlists/saved.json" ] || [ -f "$library/playlists/active.json" ]; then
     runuser -u l8nite-admin -- /usr/bin/node "$admin/migrate-playlists.mjs" --apply
     if [ -f "$library/playlists/active.json" ]; then
         runuser -u l8nite-radio -- /usr/bin/node -e '
@@ -709,6 +776,9 @@ install -m 0644 "$project/deploy/l8nite-icecast.service" "$project/deploy/l8nite
 systemctl daemon-reload
 enablement_changes="l8nite-icecast l8nite-tx l8nite-admin"
 systemctl enable l8nite-icecast.service l8nite-tx.service l8nite-admin.service
+# A standalone encoder can take over during migration. Only mark the radio
+# services as touched once this check passes, so deferral never restarts them.
+guard_source_before_restart
 touched_services="l8nite-icecast l8nite-tx l8nite-admin"
 systemctl restart l8nite-icecast.service l8nite-tx.service
 if [ "$deployment" != technification ]; then

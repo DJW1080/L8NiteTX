@@ -1,3 +1,4 @@
+import { statSync } from 'node:fs';
 import { createVisitors } from './visitors.mjs';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { chmod, lstat, readFile } from 'node:fs/promises';
@@ -18,12 +19,12 @@ import { createProgramSchedule, maxScheduleBytes } from './program-schedule.mjs'
 import { createPlaylistScheduler } from './playlist-scheduler.mjs';
 import { createAudienceHistory } from './audience-history.mjs';
 
-import { createMicrophone } from './microphone.mjs';
+import { createLineIn, createMicrophone } from './microphone.mjs';
 
 const base = '/transmit';
 const adminSocket = '/run/l8nite-admin/proxy/http.sock';
 const routes = new Map([[base, 'GET'], [`${base}/`, 'GET'], [`${base}/status`, 'GET'], [`${base}/telemetry`, 'GET'], [`${base}/visitors`, 'GET'],
-  [`${base}/spectrum`, 'GET'], [`${base}/microphone`, 'POST, PUT, DELETE'], [`${base}/login`, 'POST'], [`${base}/logout`, 'POST'], [`${base}/library`, 'GET'],
+  [`${base}/spectrum`, 'GET'], [`${base}/microphone`, 'POST, PUT, DELETE'], [`${base}/line-in`, 'POST, PUT, DELETE'], [`${base}/login`, 'POST'], [`${base}/logout`, 'POST'], [`${base}/library`, 'GET'],
   [`${base}/library/upload`, 'POST'], [`${base}/control`, 'POST'], [`${base}/account/password`, 'POST'],
   [`${base}/playlists`, 'GET, HEAD, POST'], [`${base}/playlists/activate`, 'GET, HEAD, POST'], [`${base}/playlists/repeat`, 'POST'],
   [`${base}/playlists/choices`, 'GET, HEAD'], [`${base}/schedule`, 'GET, HEAD, PUT'], [`${base}/history`, 'GET']]);
@@ -140,14 +141,15 @@ async function sendPlaylists(request, response, playlists, path, id, schedule) {
   }
   if (request.method === 'DELETE') {
     request.resume();
-    sendJson(response, 200, await playlists.remove(id, schedule.get));
+    sendJson(response, 200, await playlists.remove(id, schedule.get, request.headers['if-match']?.replace(/^"(.*)"$/, '$1')));
     return;
   }
   const input = await readOperationJson(request);
   if (path === `${base}/playlists/repeat`) {
     sendJson(response, 200, await playlists.repeat(input));
   } else {
-    sendJson(response, id ? 200 : 201, await playlists.save(input, id));
+    if (!id && !input?.creationId) throw new OperationError(400, 'Reload the studio before creating a playlist.');
+    sendJson(response, id ? 200 : 201, await playlists.save(input, id, schedule.get));
   }
 }
 
@@ -238,16 +240,32 @@ export function createAdminHandler({
   monitorNotice = 'Listen to the public feed.',
   programDirectory = dirname(credentialsPath),
   settingsPath = process.env.L8NITE_STATION_SETTINGS || '/var/www/l8nite-tx/station.json',
-  operations = createOperations({ artworkDirectory: join(programDirectory, 'artwork'), levelsFile: join(programDirectory, 'library-levels.json') }),
+  operations = createOperations({ allowOfflineLibrary: !secure, artworkDirectory: join(programDirectory, 'artwork'), levelsFile: join(programDirectory, 'library-levels.json') }),
   visitors = createVisitors(programDirectory), verifyPassword = verifyCredentials, listenerTelemetry, basePath, monitorHistory = false, runStudio = monitorHistory, syncInput, previewAudience, previewMonitor, microphoneEnabled = true,
+  studioInputPort = 8005,
+  updateMarker = secure ? '/etc/l8nite-tx/update-pending' : null,
 } = {}) {
   const microphone = createMicrophone({
+    port: studioInputPort,
     credential: microphoneEnabled ? undefined : null,
     canTalk: async () => {
       const status = await operations.status();
       return status.transmitter === 'enabled' && Boolean(status.source);
     },
   });
+  const lineIn = createLineIn({
+    port: studioInputPort,
+    credential: microphoneEnabled ? undefined : null,
+    canTalk: async () => {
+      const { transmitter, source } = await operations.status();
+      if (source === 'studio') throw new OperationError(409, 'The studio input is in use. Disconnect the current encoder first.');
+      return transmitter === 'enabled';
+    },
+  });
+  function closeInputs(owner) {
+    microphone.close(owner);
+    lineIn.close(owner);
+  }
   const stationBase = stationBasePath(basePath);
   const serveSync = createBroadcastSync(syncInput, {
     readCues: operations.broadcastCues,
@@ -266,9 +284,26 @@ export function createAdminHandler({
   const cookieName = secure ? '__Secure-l8nite-admin' : 'l8nite-admin';
   const minimumPasswordBytes = secure ? MINIMUM_PASSWORD_BYTES : PREVIEW_MINIMUM_PASSWORD_BYTES;
   const schedule = createProgramSchedule({ directory: programDirectory, settingsPath,
-    listPlaylistChoices: operations.playlists?.choices, commit: operations.playlists?.commit });
+    listPlaylistChoices: operations.playlists?.choices, ensureScheduledTracks: operations.playlists?.ensureScheduledTracks,
+    commit: operations.playlists?.commit });
   const scheduler = createPlaylistScheduler({ directory: programDirectory, schedule, playlists: operations.playlists });
-  if (runStudio) {
+  function updatePending() {
+    if (!updateMarker) return false;
+    // Follow the symlink. Renaming the verified rollback journal commits the
+    // release, including if the installer exits before removing the symlink.
+    try { statSync(updateMarker); return true; }
+    catch (error) { return error.code !== 'ENOENT'; }
+  }
+  function startStudio() {
+    if (updatePending()) {
+      setTimeout(startStudio, 1000).unref();
+      return;
+    }
+    if (visitors.expireAdmissions) {
+      const expire = () => visitors.expireAdmissions().catch(() => console.warn('Visitor admission cleanup deferred.'));
+      void expire();
+      setInterval(expire, 60_000).unref();
+    }
     if (monitorHistory) void operations.reconcileRotation?.();
     if (operations.refreshLevels) {
       operations.refreshLevels();
@@ -277,6 +312,7 @@ export function createAdminHandler({
     scheduler.start();
     audienceHistory.start();
   }
+  if (runStudio) startStudio();
   const playHistory = createPlayHistory({ directory: programDirectory });
   let nextAttemptSweep = 0;
   let checkingPasswords = 0;
@@ -435,7 +471,7 @@ export function createAdminHandler({
     return `${cookieName}=${token}; Path=${dashboardPath}; HttpOnly; SameSite=Strict; Max-Age=${maxAge}${secure ? '; Secure' : ''}`;
   }
 
-  function issueSession(response, recordKey, role, loginTheme) {
+  function issueSession(response, recordKey, role, loginTheme, cookieHeader = '') {
     const now = Date.now();
     const peers = [];
     for (const [token, session] of sessions) {
@@ -444,14 +480,18 @@ export function createAdminHandler({
     }
     if (peers.length >= maxSessions) sessions.delete(peers[0]);
     const token = randomBytes(32).toString('hex');
-    sessions.set(token, { expires: now + sessionSeconds * 1000, recordKey, role });
+    const newUnlocks = [];
     const cookies = [sessionCookie(token, sessionSeconds)];
     if (role === 'viewer') {
-      cookies.push(`l8nite-balance=1; Path=${stationBase}/; SameSite=Strict; Max-Age=31536000${secure ? '; Secure' : ''}`);
-      if (loginTheme === 'neon') {
-        cookies.push(`l8nite-bonus-themes=1; Path=${stationBase}/; SameSite=Strict; Max-Age=31536000${secure ? '; Secure' : ''}`);
+      const previous = new Set(cookieHeader.split(';').map(cookie => cookie.trim()));
+      const grants = loginTheme === 'neon' ? ['balance', 'bonus-themes'] : ['balance'];
+      for (const grant of grants) {
+        const cookie = `l8nite-${grant}=1`;
+        if (!previous.has(cookie)) newUnlocks.push(grant);
+        cookies.push(`${cookie}; Path=${stationBase}/; SameSite=Strict; Max-Age=31536000${secure ? '; Secure' : ''}`);
       }
     }
+    sessions.set(token, { expires: now + sessionSeconds * 1000, recordKey, role, newUnlocks });
     response.setHeader('Set-Cookie', cookies);
   }
 
@@ -531,9 +571,9 @@ export function createAdminHandler({
     }
     if (!validated) return sendLogin(response, 401, 'Username or password is incorrect.');
     if (operator) attempts.delete(attemptKey);
-    if (previousToken) microphone.close(previousToken);
+    if (previousToken) closeInputs(previousToken);
     sessions.delete(previousToken);
-    issueSession(response, recordKey, role, form.get('theme'));
+    issueSession(response, recordKey, role, form.get('theme'), request.headers.cookie);
     redirect(response);
   }
 
@@ -595,7 +635,7 @@ export function createAdminHandler({
     }
 
     attempts.delete(attemptKey);
-    microphone.close();
+    closeInputs();
     sessions.clear();
     issueSession(response, credentialsKey(updated), 'admin');
     sendJson(response, 200, { message: 'Password updated.' });
@@ -693,7 +733,7 @@ export function createAdminHandler({
     const isStatus = path === `${base}/status`;
     const isVisitors = path === `${base}/visitors`;
     const isTelemetry = path === `${base}/telemetry`;
-    const isMicrophone = path === `${base}/microphone`;
+    const input = path === `${base}/line-in` ? lineIn : path === `${base}/microphone` ? microphone : null;
     const isControl = path === `${base}/control`;
     const isLibrary = path === `${base}/library` || path.startsWith(`${base}/library/`);
     const isPlaylists = path === `${base}/playlists` || path.startsWith(`${base}/playlists/`);
@@ -702,7 +742,7 @@ export function createAdminHandler({
     const isHistory = path === `${base}/history`;
     const isSpectrum = path === `${base}/spectrum`;
     const isMonitor = monitorPath.test(path);
-    const isApi = isMonitor || isVisitors || isMicrophone || isStatus || isTelemetry || isControl || isLibrary || isPlaylists || isPassword || isSchedule || isHistory || isSpectrum;
+    const isApi = isMonitor || isVisitors || input || isStatus || isTelemetry || isControl || isLibrary || isPlaylists || isPassword || isSchedule || isHistory || isSpectrum;
     try {
       const socketAddress = request.socket.remoteAddress;
       const https = request.socket.encrypted || (trustedProxy && request.headers['x-forwarded-proto'] === 'https');
@@ -732,7 +772,7 @@ export function createAdminHandler({
         const token = cookieToken(request.headers.cookie, cookieName);
         if (path === `${base}/logout`) {
           request.resume();
-          microphone.close(token);
+          if (token) closeInputs(token);
           sessions.delete(token);
           response.setHeader('Set-Cookie', sessionCookie('', 0));
           redirect(response);
@@ -743,7 +783,7 @@ export function createAdminHandler({
         const recordKey = credentialsKey(record);
         const session = sessions.get(token);
         const signedIn = session && session.expires > Date.now() && session.recordKey === recordKey;
-        if (session && !signedIn) sessions.delete(token);
+        if (session && !signedIn) { closeInputs(token); sessions.delete(token); }
 
         if (isApi) {
           if (!signedIn) {
@@ -752,6 +792,10 @@ export function createAdminHandler({
           } else if (session.role !== 'admin' && (!['GET', 'HEAD'].includes(request.method) || !(viewerReads.has(path) || isMonitor))) {
             request.resume();
             sendJson(response, 403, { error: 'This studio account has read-only access.' });
+          } else if (!['GET', 'HEAD'].includes(request.method) && updatePending()) {
+            request.resume();
+            response.setHeader('Retry-After', '5');
+            sendJson(response, 503, { error: 'The station is verifying an update. Wait before making changes.' });
           } else if (isMonitor) {
             const feedPath = path.replace('/transmit/monitor', '/radio-sync');
             if (previewMonitor) previewMonitor(request, response, feedPath);
@@ -774,8 +818,8 @@ export function createAdminHandler({
             if (!block) response.writeHead(204).end();
             else if (request.headers['if-none-match'] === block.tag) response.writeHead(304, { ETag: block.tag }).end();
             else response.writeHead(200, { 'Content-Type': 'audio/flac', 'Content-Length': block.bytes.length, ETag: block.tag }).end(block.bytes);
-          } else if (isMicrophone) {
-            await microphone.handle(request, token);
+          } else if (input) {
+            await input.handle(request, token);
             sendJson(response, 200, { ok: true });
           } else if (isPassword) {
             await changePassword(request, response, record, token);
@@ -785,7 +829,8 @@ export function createAdminHandler({
             ]);
             const artworkUrl = await artworkFor(data, current);
             sendJson(response, 200, {
-              ...data, ...transmitter, microphoneAvailable: microphone.configured, masterLevel: masterLevel ?? null,
+              ...data, ...transmitter, microphoneAvailable: microphone.configured, lineInAvailable: lineIn.configured,
+              masterLevel: masterLevel ?? null, sessionExpiresAt: session.expires,
               trackTiming: projectedTrackTiming(trackTiming), artworkUrl, broadcastStartedAt: resolveBroadcastStart(data, sessionStart),
               clock: clockSample(),
             });
@@ -801,8 +846,7 @@ export function createAdminHandler({
               sendJson(response, 200, { state, bytesPerSecond, totalBytes, sampledAt, audience });
             }
           } else if (isControl) {
-            const result = await operations.control(request);
-            if (result.action === 'stop') microphone.close();
+            const result = await operations.control(request, () => closeInputs());
             refreshSessionStatus();
             sendJson(response, 200, result);
           } else if (isPlaylists) {
@@ -814,7 +858,7 @@ export function createAdminHandler({
             sendJson(response, 200, { recentlyPlayed: await recentTracks() });
           } else if (trackId) {
             request.resume();
-            sendJson(response, 200, await operations.remove(trackId));
+            sendJson(response, 200, await operations.remove(trackId, schedule.get));
           } else if (path === `${base}/library/upload`) {
             sendJson(response, 201, await operations.upload(request));
           } else {
@@ -828,7 +872,9 @@ export function createAdminHandler({
         } else if (signedIn) {
           const html = await renderTemplate(dashboardTemplate);
           const viewer = session.role === 'viewer';
+          const unlocks = request.method === 'GET' ? session.newUnlocks.splice(0) : [];
           respond(response, 200, 'text/html; charset=utf-8', html
+            .replace('<!-- NEW_UNLOCKS -->', unlocks.join(' '))
             .replace('data-studio-role="admin"', viewer ? 'data-studio-role="viewer"' : 'data-studio-role="admin"')
             .replace('<!-- MONITOR_NOTICE -->', () => escapeHtml(monitorNotice))
             .replace('<!-- ACCESS_LABEL -->', viewer ? ' · Read-only' : '')

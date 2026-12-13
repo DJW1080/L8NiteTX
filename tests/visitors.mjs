@@ -95,3 +95,21 @@ test('new-profile budgets survive restart and protect existing visitor histories
   assert.equal(await record(store(), 5, 'third'), 0);
   assert.equal((await b.list(0)).totalOpens, 5);
 });
+
+test('idle admission expiry preserves browser history, profile capacity and aggregate opens', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'l8nite-visitor-expiry-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  let at = Date.now();
+  const visitors = createVisitors(directory, () => at);
+  await visitors.record('5'.repeat(32), 'Chrome/1', 'fixture');
+  const count = () => Number(execFileSync('python3', ['-I', '-c',
+    'import sqlite3,sys; print(sqlite3.connect(sys.argv[1]).execute("SELECT count(*) FROM visitor_admissions").fetchone()[0])',
+    join(directory, 'visitors.sqlite3')]));
+  assert.equal(count(), 2);
+  at += 300000;
+  await visitors.expireAdmissions();
+  assert.equal(count(), 0);
+  const page = await visitors.list(0);
+  assert.equal(page.total, 1);
+  assert.equal(page.totalOpens, 1);
+});

@@ -46,15 +46,15 @@ export function createLibraryMetadata(libraryPath, fileInfo) {
       if (audioFileFingerprint(await fileInfo(path)) !== source) return;
       const metadata = libraryTags(await readAudioTags(path, audioDemuxer(path)));
       if (audioFileFingerprint(await fileInfo(path)) === source && visible.has(key)) {
-        cache.set(key, metadata);
+        cache.set(key, { metadata, retryAt: Infinity });
       }
     } catch (error) {
       if (error.syscall?.startsWith('spawn ')) {
         probeUnavailableUntil = Date.now() + probeRetryDelay;
         pending.clear();
       } else if (visible.has(key)) {
-        // Retry unreadable tags when the file changes.
-        cache.set(key, null);
+        // Retry transient failures on a later visit without spinning on damaged files.
+        cache.set(key, { retryAt: Date.now() + probeRetryDelay });
       }
     } finally {
       active.delete(key);
@@ -75,7 +75,8 @@ export function createLibraryMetadata(libraryPath, fileInfo) {
     const described = tracks.map(({ source, ...track }) => {
       const key = `${track.name}\0${source}`;
       visible.add(key);
-      if (cache.has(key)) return { ...track, ...cache.get(key) };
+      const cached = cache.get(key);
+      if (cached && now < cached.retryAt) return { ...track, ...cached.metadata };
       if (now >= probeUnavailableUntil && !active.has(key) && !pending.has(key)) {
         pending.set(key, { path: join(directory, track.name), source });
       }

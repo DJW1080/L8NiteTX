@@ -1,9 +1,11 @@
 """Select and verify static station updates under the installer's shared lock."""
 
+from contextlib import ExitStack
 import hashlib
 import json
 import os
 from pathlib import Path
+import posixpath
 import shutil
 import signal
 import subprocess
@@ -95,12 +97,47 @@ def release_manifest(project, root, admin, mode, host, managed):
             "installed": installed, "public": public}
 
 
+def check_configuration(saved, names, manifest):
+    installed = manifest.get("installed")
+    if not isinstance(installed, dict):
+        raise ValueError("Missing installed configuration inventory.")
+    for path, expected in installed.items():
+        # The release supplies admin modules separately. Managed Nginx links
+        # are recorded with the hash of the file they resolve to.
+        if not path.startswith("/etc/"):
+            continue
+        name = path.lstrip("/")
+        if expected is None and name not in names:
+            continue
+        seen = set()
+        while name in names and name not in seen:
+            seen.add(name)
+            member = saved.getmember(name)
+            if member.isfile():
+                result = hashlib.sha256()
+                with saved.extractfile(member) as source:
+                    for block in iter(lambda: source.read(1 << 20), b""):
+                        result.update(block)
+                if result.hexdigest() != expected:
+                    raise ValueError(f"Backed-up configuration differs from the recorded release: {path}")
+                break
+            if not (member.issym() or member.islnk()):
+                raise ValueError(f"Unexpected managed entry in backup: {path}")
+            base = posixpath.dirname(name) if member.issym() else ""
+            name = posixpath.normpath(posixpath.join("/", base, member.linkname)).lstrip("/")
+        else:
+            raise ValueError(f"Missing managed file or unresolved link in backup: {path}")
+
+
 def check_restore(project, archive):
     config = "etc/l8nite-tx/"
     with tarfile.open(archive, "r:gz") as saved:
         names = set(saved.getnames())
-        if config + "pending-static-update.json" in names:
-            raise ValueError("Choose a backup taken after the interrupted static update was recovered.")
+        if len(names) != len(saved.getmembers()):
+            raise ValueError("Ambiguous duplicate paths in the configuration archive.")
+        if any(path in names for path in (config + "pending-static-update.json", config + "update-pending",
+                                          "var/backups/l8nite-full-update.pending")):
+            raise ValueError("Choose a backup taken after the interrupted update was recovered.")
         name = config + "release-manifest.json"
         if name not in names:
             raise ValueError("This backup has no release manifest. Identify the original release separately.")
@@ -116,6 +153,7 @@ def check_restore(project, archive):
         if (manifest.get("version") != 1 or not backend or "index.html" not in public or
                 manifest.get("backend") != backend or manifest.get("public") != public):
             raise ValueError("The selected release does not match the configuration backup.")
+        check_configuration(saved, names, manifest)
         print(json.dumps({"host": manifest["host"], "mode": manifest["mode"], "webroot": manifest["root"],
                           "existing_nginx": config + "srv-existing-webroot" in names}))
 
@@ -125,6 +163,8 @@ def checked_target(root, name):
     if not target.is_relative_to(root) or target.resolve() != target or target == root:
         raise ValueError(f"Unsafe public asset path: {name}")
     for parent in (target.parent, *target.parent.parents):
+        if parent.exists() and not parent.is_dir():
+            raise ValueError(f"Unexpected public asset parent: {parent}")
         if parent.is_dir():
             info = parent.stat()
             if info.st_uid != os.geteuid() or info.st_mode & 0o022:
@@ -136,22 +176,26 @@ def checked_target(root, name):
     return target
 
 
-def replace_asset(source, target, restore=False):
-    # Keep an open Nginx response attached to the old inode during publication.
+def stage_asset(source, target, cleanup, restore=False):
     ensure_directories(target.parent, 0o755)
     with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as temp:
         path = Path(temp.name)
-    try:
-        if restore:
-            subprocess.run(["cp", "-aT", "--remove-destination", "--", source, path], check=True)
-        else:
-            shutil.copyfile(source, path)
-            path.chmod(0o644)
-        sync_path(path)
+    cleanup.callback(path.unlink, missing_ok=True)
+    if restore:
+        subprocess.run(["cp", "-aT", "--remove-destination", "--", source, path], check=True)
+    else:
+        shutil.copyfile(source, path)
+        path.chmod(0o644)
+    sync_path(path)
+    return path
+
+
+def replace_asset(source, target):
+    # Keep an open Nginx response attached to the old inode during publication.
+    with ExitStack() as cleanup:
+        path = stage_asset(source, target, cleanup)
         os.replace(path, target)
         sync_path(target.parent)
-    finally:
-        path.unlink(missing_ok=True)
 
 
 def verify_assets(origin, assets):
@@ -188,15 +232,31 @@ def recover(project, root, baseline, pending):
     previous_release = json.loads((backup / "release-manifest.json").read_text())
     if previous_release["root"] != str(root):
         raise ValueError(f"Use the original public root to recover this update: {previous_release['root']}")
+    # No content changes until every destination is safe and every recovery
+    # file is staged on its target filesystem and checked against the old release.
+    targets = {}
     for name, expected in previous["public"].items():
-        target = checked_target(root, name)
-        if expected is None:
-            durable_unlink(target, missing_ok=True)
-        else:
-            source = backup / "public" / name
-            if digest(source) != expected:
+        if (Path(name).is_absolute() or Path(name).as_posix() != name or
+                previous_release["public"].get(name) != expected):
+            raise ValueError(f"Inconsistent static recovery manifest: {name}")
+        targets[name] = checked_target(root, name)
+    with ExitStack() as cleanup:
+        staged = {}
+        for name, expected in previous["public"].items():
+            if expected is None:
+                continue
+            source = checked_target(backup / "public", name)
+            if not source.is_file() or digest(source) != expected:
                 raise ValueError(f"The backup of {name} failed its checksum.")
-            replace_asset(source, target, restore=True)
+            staged[name] = stage_asset(source, targets[name], cleanup, restore=True)
+            if digest(staged[name]) != expected:
+                raise ValueError(f"The recovery copy of {name} failed its checksum.")
+        for name, target in targets.items():
+            if name in staged:
+                os.replace(staged[name], target)
+                sync_path(target.parent)
+            else:
+                durable_unlink(target, missing_ok=True)
     write_json(baseline, previous_release)
     verify_assets(previous["origin"], previous["public"])
     check_feed(project, "verify", previous["origin"], previous["state"], "--previous")

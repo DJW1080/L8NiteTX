@@ -1,12 +1,14 @@
 """Disposable static update and enablement rollback checks."""
 
 import functools
+import fcntl
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import importlib.util
 import json
 import os
 from pathlib import Path
 import shutil
+import sqlite3
 import subprocess
 import tarfile
 import tempfile
@@ -200,6 +202,30 @@ class StaticUpdateTests(unittest.TestCase):
         self.assertFalse(self.pending.exists())
         self.assertEqual((self.root / "index.html").read_text(), "before")
 
+    def test_damaged_last_asset_or_invalid_destination_never_partially_recovers(self):
+        self.change()
+        before = self.baseline.read_bytes()
+        self.apply()
+        backup, = self.directory.glob("l8nite-static-*")
+        updater.write_json(self.pending, str(backup))
+        current = self.baseline.read_bytes()
+        last = backup / "public/retired.js"  # Sorted after index.html in the recovery manifest.
+        old = last.read_bytes()
+        last.write_bytes(b"damaged")
+        with self.assertRaisesRegex(ValueError, "checksum"):
+            updater.recover(self.project, self.root, self.baseline, self.pending)
+        last.write_bytes(old)
+        (self.root / "retired.js").symlink_to(self.unit)
+        with self.assertRaisesRegex(ValueError, "Unsafe public asset"):
+            updater.recover(self.project, self.root, self.baseline, self.pending)
+        self.assertEqual((self.root / "index.html").read_text(), "after")
+        self.assertEqual((self.root / "assets/new.js").read_text(), "new")
+        self.assertEqual(self.baseline.read_bytes(), current)
+        self.assertTrue(self.pending.is_file())
+        (self.root / "retired.js").unlink()
+        updater.recover(self.project, self.root, self.baseline, self.pending)
+        self.assertEqual(self.baseline.read_bytes(), before)
+
     def test_journal_durability_orders_backup_publication_and_rollback(self):
         self.change()
         # On Linux desktops these three roots are normally independent mounts.
@@ -354,20 +380,72 @@ exit 42
 
 
 class PackagedUpdaterTests(unittest.TestCase):
-    def test_backup_restores_a_coherent_schedule_while_the_studio_changes(self):
-        work = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        library = work / "library"
-        config, lists, admin = work / "config", library / "playlists", library / "admin"
-        for folder in (config, lists, admin):
-            folder.mkdir(parents=True)
+    def backup_fixture(self, work):
+        config = work / 'config'
+        admin = work / 'library/admin'
+        config.mkdir()
+        admin.mkdir(parents=True)
         script = (ROOT / "tools/Manage-L8Nite.ps1").read_text()
         helper = script.split("$remoteHelper = @'\n", 1)[1].split("\n'@", 1)[0]
-        for original, target in (("/var/lib/l8nite-tx", library), ("/etc/l8nite-tx", config),
+        for original, target in (("/var/lib/l8nite-tx", work/"library"), ("/etc/l8nite-tx", config),
                                  ("/etc/nginx", work/"nginx"), ("/etc/systemd/system", work/"units"),
+                                 ("/run/l8nite-tx-install.lock", work/"install.lock"),
+                                 ("/var/backups/l8nite-full-update.pending", work/"full.pending"),
                                  ("/etc/letsencrypt", work/"certs"), ("/srv/l8nitetx", work/"site"),
                                  ("/var/www/l8nite-tx", work/"web")):
             helper = helper.replace(original, str(target))
         (work / "helper.sh").write_text(helper)
+        return ["bash", str(work / "helper.sh"), "backup"]
+
+    def test_backup_defers_during_deploy_and_excludes_transient_visitor_scopes(self):
+        work = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        cmd = self.backup_fixture(work)
+        config = work / "config"
+        db = work / "library/admin/visitors.sqlite3"
+        with sqlite3.connect(db) as live:
+            live.executescript("""
+                CREATE TABLE visitors(id INTEGER PRIMARY KEY, browser TEXT, opens INTEGER);
+                INSERT INTO visitors VALUES (4, 'Chrome', 2);
+                CREATE TABLE visitor_totals(singleton INTEGER PRIMARY KEY, opens INTEGER, last_id INTEGER);
+                INSERT INTO visitor_totals VALUES (1, 9007, 4);
+                CREATE TABLE visitor_admissions(scope TEXT PRIMARY KEY, started INTEGER, used INTEGER);
+                INSERT INTO visitor_admissions VALUES ('never-archive-this-hash', 100, 5);
+            """)
+        def refused():
+            result = subprocess.run(cmd, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.stdout, b"")
+        with (work / "install.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            refused()
+        for pending in (work / "full.pending", config / "pending-static-update.json", config / "update-pending"):
+            pending.touch()
+            refused()
+            pending.unlink()
+        station = config / "station.liq"
+        station.write_text("installed")
+        (config / "release-manifest.json").write_text(json.dumps({"installed": {str(station): updater.digest(station)}}))
+        station.write_text("inconsistent")
+        refused()
+        station.write_text("installed")
+        output = work / "backup.tar.gz"
+        with output.open("wb") as dest:
+            subprocess.run(cmd, stdout=dest, check=True)
+        snapshot = work / "archived.sqlite3"
+        with tarfile.open(output) as archive:
+            snapshot.write_bytes(archive.extractfile(str(db.relative_to("/"))).read())
+        self.assertNotIn(b"never-archive-this-hash", snapshot.read_bytes())
+        with sqlite3.connect(snapshot) as saved, sqlite3.connect(db) as live:
+            self.assertEqual(saved.execute("SELECT * FROM visitor_totals").fetchall(), [(1, 9007, 4)])
+            self.assertEqual(saved.execute("SELECT * FROM visitors").fetchall(), [(4, "Chrome", 2)])
+            self.assertEqual(live.execute("SELECT count(*) FROM visitor_admissions").fetchone(), (1,))
+
+    def test_backup_restores_a_coherent_schedule_while_the_studio_changes(self):
+        work = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        library = work / "library"
+        config, lists, admin = work / "config", library / "playlists", library / "admin"
+        cmd = self.backup_fixture(work)
+        lists.mkdir()
         (admin / "schedule.json").write_text(json.dumps({"entries": [{"playlistId": "old"}]}))
         (lists / "saved.json").write_text(json.dumps([{"id": "old"}, {"id": "new"}]))
         (lists / "playout").mkdir()
@@ -400,7 +478,6 @@ else:
 """)
         wrapper.chmod(0o700)
         env = dict(os.environ, PATH=str(work) + os.pathsep + os.environ["PATH"])
-        cmd = ["bash", str(work / "helper.sh"), "backup"]
         output = work / "config.tar.gz"
         with output.open("wb") as dest:
             subprocess.run(cmd, env=env, stdout=dest, check=True)

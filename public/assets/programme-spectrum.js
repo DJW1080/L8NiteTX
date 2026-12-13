@@ -1,4 +1,4 @@
-import { transmitEndpoint } from './transmit-api.js';
+import { transmitEndpoint } from './transmit-api.js?v=studio-guard';
 import { createSpectrumDisplay, spectrumFrameMs } from './spectrum-display.js?v=peak-response';
 
 export function createProgrammeSpectrum(figure) {

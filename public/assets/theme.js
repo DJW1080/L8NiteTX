@@ -20,6 +20,7 @@
   let picker;
   let options;
   let loginTheme;
+  let spectrumRange;
   let unlocked;
   let available;
 
@@ -36,7 +37,13 @@
     const theme = available.has(value) ? value : (root.dataset.defaultTheme || 'dark');
     root.dataset.theme = theme;
     if (loginTheme) loginTheme.value = theme;
-    chromeColor.content = getComputedStyle(root).getPropertyValue('--page').trim();
+    const palette = getComputedStyle(root);
+    if (spectrumRange) {
+      const peak = palette.getPropertyValue('--bar-peak-name').trim() || 'Peak';
+      spectrumRange.textContent = peak + ' ≥ −12 dBFS';
+      spectrumRange.title = 'Band levels from −72 to 0 dBFS. ' + peak + ' steps at −12, −8 and −4 dBFS.';
+    }
+    chromeColor.content = palette.getPropertyValue('--page').trim();
     if (!picker) return;
     picker.querySelector(`input[value="${theme}"]`).checked = true;
     const summary = picker.querySelector('summary');
@@ -74,6 +81,7 @@
   restore();
   document.addEventListener('DOMContentLoaded', () => {
     loginTheme = document.querySelector('.sign-in-form input[name="theme"]');
+    spectrumRange = document.querySelector('.spectrum-range');
     picker = document.querySelector('.theme-picker');
     if (!picker) return;
     options = document.createElement('fieldset');
@@ -89,7 +97,9 @@
       if (!picker.contains(event.target)) picker.open = false;
     });
     picker.addEventListener('focusout', event => {
-      if (event.relatedTarget && !picker.contains(event.relatedTarget)) picker.open = false;
+      const next = event.relatedTarget;
+      // A label tap can focus the containing dialog before its radio gets the click.
+      if (next && !picker.contains(next) && next !== picker.closest('dialog')) picker.open = false;
     });
     picker.addEventListener('keydown', event => {
       if (event.key !== 'Escape' || !picker.open) return;
@@ -104,5 +114,6 @@
   });
   window.addEventListener('pageshow', restore);
   window.addEventListener('focus', restore);
+  window.matchMedia('(forced-colors: active)').addEventListener?.('change', restore);
   document.addEventListener('visibilitychange', () => { if (!document.hidden) restore(); });
 })();

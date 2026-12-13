@@ -1,5 +1,5 @@
 import { createPager } from './pagination.js';
-import { transmitRequest } from './transmit-api.js';
+import { transmitRequest } from './transmit-api.js?v=studio-guard';
 
 const list = document.querySelector('[data-visitor-list]');
 const table = document.querySelector('[data-visitor-table]');

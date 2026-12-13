@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -83,6 +84,46 @@ def save_paths(directory, paths):
     (directory / "manifest.json").write_text(json.dumps([existing, missing]))
 
 
+def save_playlists(directory, playlists):
+    """Capture the stopped studio's selection and its surviving immutable audio."""
+    root = playlists / "playout"
+    paths = [playlists / name for name in ("saved.json", "active.json", "scheduled.json", "switches.json")]
+    directories = {}
+    active = playlists / "active.json"
+    if playlists.resolve() != playlists or any(path.is_symlink() for path in paths):
+        raise ValueError("Unexpected link in studio playlist state")
+    if active.exists():
+        tracks = json.loads(active.read_text())["tracks"]
+        if not isinstance(tracks, list) or len(tracks) > 100:
+            raise ValueError("Invalid active playlist")
+        for name in set(tracks):
+            pin = Path(name)
+            if not pin.is_relative_to(root):
+                # Older selections can refer to the original library files.
+                # Never copy, unlink or replace those originals during rollback.
+                continue
+            folder = pin.parent
+            if (folder.parent != root or not re.fullmatch("[0-9a-f]{64}", folder.name)
+                    or pin.resolve() != pin or pin.is_symlink()):
+                raise ValueError(f"Invalid active playout path: {pin}")
+            # Permanent deletes can leave a deliberately unavailable reference.
+            if not pin.exists():
+                continue
+            if not pin.is_file() or checksum_of(pin) != folder.name:
+                raise ValueError(f"Active playout copy differs from its recorded digest: {pin}")
+            paths.append(pin)
+            key = hashlib.sha256(pin.name.encode()).hexdigest()
+            for marker in folder.glob(f".owner-{key}-*"):
+                if not marker.is_file() or marker.is_symlink():
+                    raise ValueError(f"Unexpected playout ownership record: {marker}")
+                paths.append(marker)
+            for parent in (root, folder):
+                info = parent.stat()
+                directories[str(parent)] = [stat.S_IMODE(info.st_mode), info.st_uid, info.st_gid]
+    save_paths(directory, paths)
+    (directory / "playout-directories.json").write_text(json.dumps(directories))
+
+
 def read_snapshot(directory, require_identities):
     existing, missing = json.loads((directory / "manifest.json").read_text())
     identities = {}
@@ -100,6 +141,25 @@ def read_snapshot(directory, require_identities):
 
 def restore(directory, require_identities=False):
     existing, missing, identities = read_snapshot(directory, require_identities)
+    inventory = directory / "playout-directories.json"
+    if inventory.is_file():
+        # Pruning removes empty digest directories too. Recreate them with the
+        # original service ownership before putting verified recordings back.
+        root = next((Path(path).parent / "playout" for path in existing if Path(path).name == "active.json"), None)
+        for name, (mode, uid, gid) in json.loads(inventory.read_text()).items():
+            folder = Path(name)
+            if (folder.resolve() != folder or
+                    not (folder == root or (folder.parent == root and re.fullmatch("[0-9a-f]{64}", folder.name))) or
+                    not any(Path(path).is_relative_to(folder) for path in existing)):
+                raise ValueError(f"Invalid playout directory: {name}")
+            if not folder.exists():
+                folder.mkdir(mode=0o700)
+            # Recovery can itself be interrupted between mkdir and chown.
+            info = folder.stat()
+            if (info.st_uid, info.st_gid) != (uid, gid):
+                os.chown(folder, uid, gid)
+            if stat.S_IMODE(folder.stat().st_mode) != mode:
+                folder.chmod(mode)
     for path in existing:
         subprocess.run(["cp", "-aT", "--remove-destination", "--", str(directory) + path, path], check=True)
     for path in missing:
@@ -124,6 +184,8 @@ if __name__ == "__main__":
                 path.unlink()
     elif action == "save-files":
         save_paths(Path(directory), list(map(Path, args)))
+    elif action == "save-playlists":
+        save_playlists(Path(directory), Path(args[0]))
     elif action == "verify":
         read_snapshot(Path(directory), require_identities=True)
     elif action in ("restore", "restore-verified"):

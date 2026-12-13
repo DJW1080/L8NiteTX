@@ -1,9 +1,12 @@
-import { startBroadcastSync } from './broadcast-sync.js?v=delivery-2';
-import { showMicrophoneAvailability } from './microphone.js?v=poll-recovery';
-import { showMaster } from './studio-output.js';
+import { startBroadcastSync } from './broadcast-sync.js?v=mobile-sync-9';
+import { showPCSourceStatus } from './pc-source.js?v=studio-guard';
+import { showMicrophoneAvailability } from './microphone.js?v=studio-guard';
+import { studioCommand } from './studio-commands.js';
+import { showMaster } from './studio-output.js?v=studio-guard';
 import { mountListenerSpectrum } from './listener-spectrum.js?v=retained-peaks';
-import { confirmOperation, transmitRequest } from './transmit-api.js';
+import { checkSession, confirmOperation, transmitRequest } from './transmit-api.js?v=studio-guard';
 import { createStationClock, formatTrackTime, formatUptime } from './radio-clock.js';
+import { mountTrackArtwork } from './track-artwork.js';
 
 const refreshButton = document.querySelector('[data-refresh]');
 const stateLabel = document.querySelector('[data-broadcast-state]');
@@ -11,7 +14,7 @@ const stateText = stateLabel.querySelector('[data-broadcast-state-label]');
 const stateDetail = document.querySelector('[data-broadcast-detail]');
 const trackLabel = document.querySelector('[data-track]');
 const artistLabel = document.querySelector('[data-artist]');
-const trackArtwork = document.querySelector('[data-track-artwork]');
+const showArtwork = mountTrackArtwork(document.querySelector('[data-track-artwork]'));
 const timingPanel = document.querySelector('[data-track-timing]');
 const progress = document.querySelector('[data-track-progress]');
 const elapsedLabel = document.querySelector('[data-track-elapsed]');
@@ -38,16 +41,8 @@ let liveMonitor;
 let refreshing;
 let statusPaused = false;
 let workingControl = false;
-const skipKey = 'l8nite.pendingSkip';
-let pendingSkip;
-try { pendingSkip = sessionStorage.getItem(skipKey); } catch { /* Storage is optional. */ }
-function rememberSkip(id) {
-  pendingSkip = id;
-  try {
-    if (id) sessionStorage.setItem(skipKey, id);
-    else sessionStorage.removeItem(skipKey);
-  } catch { /* Keep the operation in memory. */ }
-}
+const skipRequest = studioCommand('Skip', ['skip']);
+const broadcastRequest = studioCommand('Broadcast', ['start', 'stop']);
 let monitorState = 'idle';
 let timing;
 let broadcastStartedAt = null;
@@ -67,11 +62,11 @@ function updateMonitorSpectrum() {
 
 function updateControlButtons() {
   const enabled = transmitter === 'enabled';
-  broadcastButton.disabled = workingControl || transmitter === 'unavailable';
+  broadcastButton.disabled = workingControl || (!broadcastRequest.pending && transmitter === 'unavailable');
   broadcastButton.toggleAttribute('data-enabled', enabled);
-  broadcastLabel.textContent = enabled ? 'Stop broadcast' : 'Start broadcast';
-  skipButton.disabled = workingControl || (!pendingSkip && (!enabled || !onAir || source !== 'rotation'));
-  skipButton.querySelector('span').textContent = pendingSkip ? 'Check skip status' : 'Skip track';
+  broadcastLabel.textContent = broadcastRequest.pending ? 'Check broadcast status' : enabled ? 'Stop broadcast' : 'Start broadcast';
+  skipButton.disabled = workingControl || (!skipRequest.pending && (!enabled || !onAir || source !== 'rotation'));
+  skipButton.querySelector('span').textContent = skipRequest.pending ? 'Check skip status' : 'Skip track';
 }
 
 function updateMonitorButton() {
@@ -160,21 +155,49 @@ function sameOriginArtwork(value) {
 function syncTrackArtwork(artworkUrl, album) {
   const path = onAir ? sameOriginArtwork(artworkUrl) : null;
   const albumName = typeof album === 'string' ? album.trim() : '';
-  trackArtwork.alt = path ? (albumName ? `Cover art for ${albumName}` : 'Album cover') : '';
-  if (path === trackArtwork.getAttribute('src')) return;
-
-  trackArtwork.hidden = true;
-  if (path) trackArtwork.src = path;
-  else trackArtwork.removeAttribute('src');
+  showArtwork(path, albumName ? `Cover art for ${albumName}` : 'Album cover');
 }
 
-function renderStatus(status, transitMs = 0) {
+const warning = document.querySelector('[data-session-warning]');
+const remaining = document.querySelector('[data-session-remaining]');
+let expiryTimer;
+function updateSession(expires) {
+  if (!Number.isFinite(expires)) return;
+  clearTimeout(expiryTimer);
+  const left = expires - stationClock.now();
+  if (left <= 0) {
+    try { checkSession(401); } catch { /* Navigation is already underway. */ }
+    return;
+  }
+  const minutes = Math.ceil(left / 60000);
+  const text = minutes >= 60 ? Math.floor(minutes / 60) + 'h ' + (minutes % 60) + 'm' :
+    left < 60000 ? 'less than a minute' : minutes + ' min';
+  if (remaining) {
+    remaining.hidden = false;
+    remaining.textContent = 'Studio session ends in ' + text + '. Browser inputs stop when it expires.';
+  }
+  if (warning) {
+    warning.hidden = left > 600000;
+    const label = warning.querySelector('[data-session-warning-label]');
+    const message = 'Session ends in ' + text + '. Signing in again stops browser audio inputs and discards unsaved edits.';
+    if (!warning.hidden && label.textContent !== message) label.textContent = message;
+  }
+  expiryTimer = setTimeout(() => updateSession(expires), Math.min(left, 30000));
+}
+window.addEventListener('l8nite:session-expired', () => {
+  clearTimeout(expiryTimer);
+  if (monitorState !== 'idle') stopMonitor();
+}, { once: true });
+
+function renderStatus(status, transitMs = 0, requestedAt) {
+  updateSession(status.sessionExpiresAt);
   const state = signalLabels.has(status.state) ? status.state : 'unavailable';
   onAir = state === 'on-air';
   transmitter = status.transmitter ?? 'unavailable';
   source = status.source;
-  showMaster(status.masterLevel);
+  showMaster(status.masterLevel, stationClock);
   showMicrophoneAvailability(status);
+  showPCSourceStatus(status, requestedAt);
 
   if (stateLabel.dataset.broadcastState !== state) {
     stateLabel.dataset.broadcastState = state;
@@ -222,7 +245,7 @@ export function refreshStatus(manual = false) {
   refreshing = transmitRequest('status')
     .then(status => {
       const transitMs = stationClock.sync(status.clock, requestedAt);
-      renderStatus(status, transitMs);
+      renderStatus(status, transitMs, requestedAt);
     })
     .catch(() => renderStatus({ state: 'unavailable' }))
     .finally(() => {
@@ -236,37 +259,27 @@ export function refreshStatus(manual = false) {
 
 async function runControl(action) {
   if (workingControl) return;
-  if (action === 'stop' && !await confirmOperation('Stop broadcasting?', 'This disconnects listeners until you start the broadcast again.', 'Stop broadcast')) return;
+  const command = action === 'skip' ? skipRequest : broadcastRequest;
+  const checking = Boolean(command.pending);
+  if (!checking && action === 'stop' && !await confirmOperation('Stop broadcasting?', 'This disconnects listeners until you start the broadcast again.', 'Stop broadcast')) return;
   workingControl = true;
   updateControlButtons();
   try {
     controlFeedback.textContent = 'Working…';
-    const body = { action };
-    if (action === 'skip') {
-      if (pendingSkip) body.action = 'skip-status';
-      else rememberSkip(Math.floor(stationClock.now()) + '-' + crypto.randomUUID());
-      body.operationId = pendingSkip;
-    }
-    const result = await transmitRequest('control', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-    });
-    if (action === 'skip' && result.operationId === pendingSkip) {
-      if (result.state === 'unconfirmed' && body.action === 'skip-status') {
-        if (await confirmOperation('Skip outcome unknown', result.message, 'Clear this request')) rememberSkip(null);
-      } else if (['confirmed', 'rejected', 'expired'].includes(result.state)) rememberSkip(null);
-    }
-    if (action === 'stop') {
+    const result = await command.run({ action }, stationClock.now());
+    if (!checking && action === 'stop' && result.state === 'confirmed') {
       showMicrophoneAvailability({ transmitter: 'disabled' });
+      showPCSourceStatus({ transmitter: 'disabled' });
       if (monitorState !== 'idle') stopMonitor();
     }
-    controlFeedback.textContent = result.message;
+    controlFeedback.textContent = checking && result.state === 'confirmed' && action !== 'skip'
+      ? 'Previous command confirmed. The display shows the current broadcast.' : result.message;
     await refreshing;
     await refreshStatus();
   } catch (error) {
-    controlFeedback.textContent = action === 'skip' && pendingSkip
-      ? 'Skip outcome pending. Use Check skip status to see the result.' : error.message;
+    controlFeedback.textContent = !command.pending ? error.message : action === 'skip'
+      ? 'Skip outcome pending. Use Check skip status to see the result.'
+      : 'The broadcast command has no response yet. Check broadcast status before trying again.';
   } finally {
     workingControl = false;
     updateControlButtons();
@@ -310,10 +323,7 @@ audio.addEventListener('ended', () => stopMonitor('The stream ended.'));
 audio.addEventListener('error', () => {
   if (monitorState !== 'idle') stopMonitor('The audio connection was lost. Try again.');
 });
-trackArtwork.addEventListener('load', () => {
-  if (trackArtwork.complete && trackArtwork.naturalWidth > 0) trackArtwork.hidden = false;
-});
-trackArtwork.addEventListener('error', () => { trackArtwork.hidden = true; });
+window.addEventListener('l8nite:source-refresh', () => refreshStatus());
 refreshButton.addEventListener('click', () => refreshStatus(true));
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden) refreshStatus();

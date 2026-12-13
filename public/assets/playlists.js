@@ -1,5 +1,5 @@
-import { confirmOperation, transmitRequest } from './transmit-api.js';
-import { refreshStatus } from './transmit.js?v=skip-receipts';
+import { confirmOperation, transmitRequest } from './transmit-api.js?v=studio-guard';
+import { refreshStatus } from './transmit.js?v=mobile-sync-9';
 import { createPager } from './pagination.js';
 import { displayTrack, findTracks } from './track-search.js';
 
@@ -40,6 +40,7 @@ let busy = false;
 let loadingLibrary = false;
 let editingId;
 let editingRevision;
+let creationId;
 let conflictingRevision;
 let latestLoad = 0;
 let refreshing = false;
@@ -209,6 +210,7 @@ async function mutate(path, options) {
     refreshStatus();
     return true;
   } catch (error) {
+    if (options.method === 'DELETE' && [404, 409].includes(error.status)) await loadPlaylists();
     feedback.textContent = error.message;
   } finally {
     busy = false;
@@ -286,7 +288,9 @@ async function activate(playlistId) {
 
 async function removePlaylist(playlist) {
   if (!await confirmOperation('Remove playlist?', `“${playlist.name}” will be removed. Its audio files stay in the music library.`, 'Remove playlist')) return;
-  const removed = await mutate(`playlists/${encodeURIComponent(playlist.id)}`, { method: 'DELETE' });
+  const removed = await mutate(`playlists/${encodeURIComponent(playlist.id)}`, {
+    method: 'DELETE', headers: { 'If-Match': '"' + playlist.revision + '"' },
+  });
   if (removed) notifyPlaylistChange();
 }
 
@@ -380,6 +384,7 @@ function openEditor(playlist) {
   editorRequest = opening;
   editingId = playlist?.id ?? null;
   editingRevision = playlist?.revision;
+  creationId = playlist ? undefined : crypto.randomUUID();
   conflictingRevision = undefined;
   conflict.hidden = true;
   draft = [...(playlist?.tracks ?? [])];
@@ -441,13 +446,14 @@ form.addEventListener('submit', async (event) => {
   try {
     const path = editingId ? `playlists/${encodeURIComponent(editingId)}` : 'playlists';
     const result = await transmitRequest(path, jsonBody(editingId ? 'PUT' : 'POST',
-      { name, revision: editingRevision, trackIds: draft.map(track => track.id) }));
+      { name, creationId, revision: editingRevision, trackIds: draft.map(track => track.id) }));
     editor.close();
     feedback.textContent = result.message;
     await loadPlaylists();
     notifyPlaylistChange();
   } catch (error) {
     showEditorError(error.message);
+    if (!editingId && error.status === 409) await loadPlaylists();
     if (editingId && error.status === 409) {
       await loadPlaylists();
       const latest = state?.playlists.find(playlist => playlist.id === editingId);

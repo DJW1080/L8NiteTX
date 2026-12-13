@@ -26,6 +26,34 @@ update_spec.loader.exec_module(static_update)
 
 
 class StateTests(unittest.TestCase):
+    def test_full_release_refuses_a_live_input_but_the_feed_still_counts_as_on_air(self):
+        active = {"icestats": {"source": {"listenurl": "http://local/studio.ogg"}}}
+        with patch.object(feed.Endpoint, "json", return_value=active), \
+                patch.object(feed, "transmitter_status", return_value="studio") as status:
+            self.assertEqual(feed.preflight(), "on-air")
+            with self.assertRaisesRegex(feed.ProbeError, "live studio source"):
+                feed.preflight(restarting=True)
+            status.return_value = "rotation"
+            self.assertEqual(feed.preflight(restarting=True), "on-air")
+            status.return_value = "waiting"
+            with self.assertRaises(feed.ProbeError):
+                feed.preflight(restarting=True)
+
+    def test_native_feed_cannot_be_resampled_downmixed_or_bit_reduced_to_pass(self):
+        for rate, layout, fmt, valid in [(44100, "stereo", "s16", True),
+                                         (48000, "stereo", "s16", False),
+                                         (44100, "mono", "s16", False),
+                                         (44100, "stereo", "s32", False)]:
+            with self.subTest(rate=rate, layout=layout, fmt=fmt):
+                audio = subprocess.check_output(["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi",
+                    "-i", f"anullsrc=r={rate}:cl={layout}", "-t", "1", "-sample_fmt", fmt, "-f", "flac", "-"])
+                result = subprocess.run(feed.decoder("flac", 1), input=audio, capture_output=True, timeout=5)
+                if valid:
+                    feed.decoded(result.returncode, result.stdout, 1)
+                else:
+                    with self.assertRaises(feed.ProbeError):
+                        feed.decoded(result.returncode, result.stdout, 1)
+
     def test_local_health_identity_is_private_to_sync_requests_and_removed_after_use(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         endpoint = feed.Endpoint("https://station.test")
@@ -117,6 +145,21 @@ class StateTests(unittest.TestCase):
             with self.assertRaisesRegex(feed.ProbeError, "Stale mobile"):
                 feed.check_mobile(endpoint)
 
+    def test_allow_nine_second_lead_within_the_relay_limit(self):
+        endpoint = feed.Endpoint("http://station.test")
+        now = time.time() * 1000
+        document = {"generation": "a" * 24, "first": 0, "last": 11, "serverMs": now}
+        audio = subprocess.check_output(["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi",
+            "-i", "anullsrc=r=44100:cl=stereo", "-t", "1", "-sample_fmt", "s16", "-f", "flac", "-"])
+        with patch.object(endpoint, "fetch", return_value=audio), patch.object(endpoint, "json", return_value=document):
+            for lead_ms in (9000, 10500):
+                document["epoch"] = now - 11000 + lead_ms
+                self.assertEqual(feed.desktop_block(endpoint), document)
+            for lead_ms in (-1000, 10501):
+                document["epoch"] = now - 11000 + lead_ms
+                with self.assertRaisesRegex(feed.ProbeError, "current playable block"):
+                    feed.desktop_block(endpoint)
+
     def test_failed_update_keeps_snapshot_until_previous_listener_passes(self):
         installer = (ROOT / "deploy/install.sh").read_text()
         cleanup = installer[installer.index("listener_origin() {"):installer.index("# Recover before parsing")]
@@ -165,7 +208,7 @@ class NginxTests(unittest.TestCase):
 import {createServer} from 'node:http';
 import {readFileSync} from 'node:fs';
 import {createBroadcastSync} from './admin/broadcast-sync.mjs';
-const serve = createBroadcastSync(process.cwd() + '/samples/night-bus.mp3');
+const serve = createBroadcastSync(process.argv[3]);
 const handle = (req, res) => {
   const path = req.url.replace(/^\\/projects\\/l8nite-tx/, '');
   const mode = readFileSync(process.argv[1], 'utf8').trim();
@@ -182,7 +225,7 @@ const handle = (req, res) => {
     res.end(JSON.stringify({icestats:{source:{listenurl:'http://local/' + (bad ? 'live.mp3' : 'studio.ogg')}}}));
   } else if (path === '/live.mp3') {
     res.end(readFileSync('samples/night-bus.mp3'));
-  } else if (!serve(req, res, path)) {
+  } else if (!serve(req, res, path.split('?')[0])) {
     res.writeHead(404).end();
   }
 };
@@ -192,7 +235,15 @@ admin.listen(process.argv[2], () => icecast.listen(0,'127.0.0.1',()=>console.log
 """
         mode = work / "mode"
         mode.write_text("current")
-        server = subprocess.Popen(["node", "--input-type=module", "-e", server_code, str(mode), str(work / "admin.sock")], cwd=ROOT,
+        source = work / "station.ogg"
+        # The first check only hears silence. Later checks need enough bytes
+        # for a read through the original connection after a static update.
+        subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+                        "anullsrc=r=44100:cl=stereo:d=25[s];anoisesrc=r=44100:d=65:seed=50[n];"
+                        "[s][n]concat=n=2:v=0:a=1", "-ac", "2", "-sample_fmt", "s16", "-c:a", "flac", str(source)],
+                       check=True)
+        server = subprocess.Popen(["node", "--input-type=module", "-e", server_code, str(mode), str(work / "admin.sock"),
+                                   str(source)], cwd=ROOT,
                                   stdout=subprocess.PIPE, text=True, start_new_session=True)
         self.addCleanup(server.stdout.close)
         self.addCleanup(server.wait)
@@ -240,6 +291,9 @@ http {{
             feed.retry(lambda: current.json("station.json"), 3)
             for endpoint in (current, portal):
                 feed.verify_pages(endpoint, player, "configured")
+            # Exercise the production timeout and aligned connection on a
+            # cold, silent source before any desktop request warms the relay.
+            feed.check_mobile(current)
             mode.write_text("setup")
             feed.verify_pages(current, player, "setup")
             mode.write_text("current")

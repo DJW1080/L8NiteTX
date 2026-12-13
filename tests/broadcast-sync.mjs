@@ -180,3 +180,226 @@ test('a phone returning with audio buffered from an old generation requests one 
   page.dispatchEvent(new Event('visibilitychange'));
   assert.equal(joins, 1);
 });
+
+test('live audio with no ranges only speeds up after sustained progress, coasts on stalls and polls less', async t => {
+  const previous = globalThis.document;
+  globalThis.document = Object.assign(new EventTarget(), { hidden: false });
+  let now = 1000;
+  t.mock.method(performance, 'now', () => now);
+  let scheduled;
+  t.mock.method(globalThis, 'setTimeout', (callback, ms) => { scheduled = { callback, ms }; });
+  const audio = Object.assign(new EventTarget(), {
+    currentTime: 0, playbackRate: 1, paused: false, readyState: 4,
+    buffered: { length: 0 }, seekable: { length: 0 },
+  });
+  const stop = followNativeClock(audio, async () => ({ mediaEpoch: 0, serverMs: now }));
+  t.after(() => {
+    stop();
+    if (previous === undefined) delete globalThis.document;
+    else globalThis.document = previous;
+  });
+  audio.onloadeddata();
+  await Promise.resolve();
+  assert.equal(scheduled.ms, 2000);
+  function advance(time, movement) {
+    now += time;
+    const position = audio.currentTime + movement;
+    audio.currentTime = position;
+    audio.ontimeupdate();
+    assert.equal(audio.currentTime, position, 'an unknown buffer is never seeked');
+  }
+  advance(500, 0.5);
+  advance(500, 0.5);
+  assert.equal(audio.playbackRate, 1);
+  advance(500, 0.5);
+  assert.equal(audio.playbackRate, 1.02);
+  audio.dispatchEvent(new Event('waiting'));
+  assert.equal(audio.playbackRate, 1);
+  advance(500, 0);
+  await scheduled.callback();
+  advance(1000, 0.9);
+  assert.equal(audio.playbackRate, 1);
+  advance(600, 0.6);
+  assert.equal(audio.playbackRate, 1.02);
+  advance(1500, 0);
+  assert.equal(audio.playbackRate, 1);
+  audio.readyState = 3;
+  advance(800, 0.8);
+  advance(800, 0.8);
+  advance(800, 0.8);
+  assert.equal(audio.playbackRate, 1);
+  audio.readyState = 4;
+  await scheduled.callback();
+  for (let tick = 0; tick < 340; tick++) {
+    if (tick % 4 === 0) await scheduled.callback();
+    advance(500, 0.5 * audio.playbackRate);
+  }
+  assert.ok(Math.abs(now / 1000 - audio.currentTime) < 0.025, 'catches up without reconnecting');
+  assert.equal(audio.playbackRate, 1);
+});
+
+test('a clock that ignores rate changes offers a manual rejoin without cycling the stream', async t => {
+  const previous = globalThis.document;
+  globalThis.document = Object.assign(new EventTarget(), { hidden: false });
+  let now = 3100;
+  t.mock.method(performance, 'now', () => now);
+  let read;
+  t.mock.method(globalThis, 'setTimeout', callback => { read = callback; });
+  const audio = Object.assign(new EventTarget(), {
+    currentTime: 0, playbackRate: 1, paused: false, readyState: 4,
+    buffered: { length: 0 }, seekable: { length: 0 },
+  });
+  const stop = followNativeClock(audio, async () => ({ mediaEpoch: 0, serverMs: now }),
+    () => assert.fail('do not automatically abandon a playing stream'));
+  t.after(() => {
+    stop();
+    if (previous === undefined) delete globalThis.document;
+    else globalThis.document = previous;
+  });
+  audio.onloadeddata();
+  await Promise.resolve();
+  assert.equal(stop.needsRejoin(), false);
+  for (let tick = 0; tick < 26; tick++) {
+    now += 500;
+    audio.currentTime += 0.5;
+    audio.ontimeupdate();
+    if (tick % 4 === 3) await read();
+  }
+  assert.equal(stop.needsRejoin(), true);
+  audio.currentTime = now / 1000;
+  audio.ontimeupdate();
+  assert.equal(stop.needsRejoin(), false);
+  assert.equal(audio.playbackRate, 1);
+});
+
+test('persistent five-second lag needs fresh foreground checks and rejoins once even if the decoder stays slow', async t => {
+  const previous = globalThis.document;
+  globalThis.document = Object.assign(new EventTarget(), { hidden: false });
+  let now = 5100, read, joins = 0, stop;
+  t.mock.method(performance, 'now', () => now);
+  t.mock.method(globalThis, 'setTimeout', callback => { read = callback; });
+  const audio = Object.assign(new EventTarget(), {
+    currentTime: 0, playbackRate: 1, paused: false, readyState: 4,
+    buffered: { length: 0 }, seekable: { length: 0 },
+  });
+  t.after(() => { stop(); if (!previous) delete globalThis.document; else globalThis.document = previous; });
+  async function attach() {
+    const mediaEpoch = now - 5100;
+    audio.currentTime = 0;
+    stop = followNativeClock(audio, async () => ({ mediaEpoch, serverMs: now }), () => { joins++; });
+    audio.onloadeddata();
+    await Promise.resolve();
+  }
+  async function run(seconds) {
+    for (let s = 0; s < seconds; s++) {
+      now += 1000;
+      audio.currentTime += 1;
+      audio.ontimeupdate?.();
+      if (s % 2) await read();
+    }
+  }
+  await attach();
+  await run(8);
+  document.hidden = true;
+  document.dispatchEvent(new Event('visibilitychange'));
+  await run(30);
+  document.hidden = false;
+  document.dispatchEvent(new Event('visibilitychange'));
+  await Promise.resolve();
+  await run(8);
+  assert.equal(joins, 0);
+  await run(6);
+  assert.equal(joins, 1);
+  await attach();
+  await run(330);
+  assert.equal(joins, 1);
+  assert.equal(stop.needsRejoin(), true);
+});
+
+// Exercise actual clock replies independently of browser timeupdate events.
+function mobileClock(t, rateMode, delayMs = 420) {
+  let now = 0, next, stop, desired = 1, writes = 0;
+  const page = Object.assign(new EventTarget(), { hidden: false });
+  const previous = globalThis.document;
+  globalThis.document = page;
+  t.mock.method(performance, 'now', () => now);
+  t.mock.method(globalThis, 'setTimeout', callback => { next = callback; });
+  const corrections = [];
+  const audio = Object.assign(new EventTarget(), {
+    paused: false, currentTime: 0, readyState: 4, buffered: { length: 0 }, seekable: { length: 0 },
+  });
+  Object.defineProperty(audio, 'playbackRate', {
+    get: () => desired,
+    set(rate) {
+      writes++;
+      if (rateMode === 'throws') throw new Error('Unsupported speed');
+      if (rateMode !== 'clamps') desired = rate;
+    },
+  });
+  t.after(() => {
+    stop?.();
+    if (previous === undefined) delete globalThis.document;
+    else globalThis.document = previous;
+  });
+  async function connect() {
+    const mediaEpoch = now - delayMs;
+    audio.currentTime = 0;
+    stop = followNativeClock(audio, async () => ({ generation: 'live', mediaEpoch, epoch: 0,
+      startAheadMs: 150, serverMs: now }), ahead => corrections.push(ahead));
+    audio.onloadeddata();
+    await Promise.resolve();
+  }
+  async function run(seconds) {
+    for (let tick = 0; tick < seconds * 2; tick++) {
+      now += 500;
+      audio.currentTime += 0.5 * (rateMode === 'works' ? desired : 1);
+      audio.ontimeupdate?.();
+      if ((tick + 1) % 4 === 0) await next();
+    }
+  }
+  return { connect, run, audio, page, corrections, writes: () => writes, rejoin: () => stop.needsRejoin() };
+}
+
+for (const mode of ['ignores', 'clamps', 'throws']) {
+  test('a decoder that ' + mode + ' speed corrections gets one calibrated join, then manual control', async t => {
+    const m = mobileClock(t, mode);
+    await m.connect();
+    await m.run(8);
+    assert.deepEqual(m.corrections, []);
+    m.audio.dispatchEvent(new Event('waiting'));
+    await m.run(6);
+    assert.deepEqual(m.corrections, []);
+    await m.run(6);
+    assert.deepEqual(m.corrections, [570]);
+    assert.ok(m.writes() <= 4, 'should not repeatedly write rejected rates');
+    await m.connect();
+    await m.run(325);
+    assert.deepEqual(m.corrections, [570], 'a persistent fault must not cycle a healthy connection');
+    assert.equal(m.rejoin(), true);
+  });
+}
+
+test('an effective native correction stays on one connection', async t => {
+  const m = mobileClock(t, 'works');
+  await m.connect();
+  await m.run(30);
+  assert.ok(Math.abs(m.audio.currentTime - 30.42) < 0.025);
+  assert.deepEqual(m.corrections, []);
+  assert.equal(m.rejoin(), false);
+});
+
+test('a hidden player cannot use a stale progress trial to trigger a corrective join', async t => {
+  const m = mobileClock(t, 'ignores', -180);
+  await m.connect();
+  await m.run(6);
+  m.page.hidden = true;
+  m.page.dispatchEvent(new Event('visibilitychange'));
+  await m.run(40);
+  m.page.hidden = false;
+  m.page.dispatchEvent(new Event('visibilitychange'));
+  await Promise.resolve();
+  await m.run(6);
+  assert.deepEqual(m.corrections, []);
+  await m.run(6);
+  assert.deepEqual(m.corrections, [0], 'the server should never receive a negative advance');
+});

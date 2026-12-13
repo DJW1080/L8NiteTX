@@ -11,8 +11,20 @@ import { createInterface } from 'node:readline';
 
 const second = 1000;
 const retrySeconds = 2;
-const retained = 18;
-const lead = 5 * second;
+// A quiet FLAC passage can deliver very few bytes over several seconds.
+// Keep all clients on one clock with enough future audio for native decoders.
+const lead = 9 * second;
+const retained = lead / second + 13; // Preserve the previous window behind playout.
+// Allow normal Ogg page jitter, but never let a compressed history burst
+// move the playhead outside the retained window.
+const maxLead = lead + 1500;
+const workerTimeout = 10 * second;
+// Allow FFmpeg to acquire the source, build the lead and wait for the next
+// join boundary. A stalled decoder still expires independently, after 10 s.
+const startupTimeout = lead + 7 * second; // Below the public proxy's 18-second read timeout.
+// Count the current partial second and one full stereo 16-bit FLAC block
+// per second of maximum lead, including space for frame and HTTP overhead.
+const mobileQueueLimit = (1 + Math.ceil(maxLead / second)) * 192 * 1024;
 const stationTime = () => performance.timeOrigin + performance.now();
 export const syncRelayAgent = 'L8Nite-TX-sync-relay/1';
 
@@ -102,8 +114,12 @@ export function createBroadcastSync(input = 'http://127.0.0.1:8018/studio.ogg', 
   const mobileListeners = new Map();
   const spectrum = createSpectrumMeter(retained + 2);
 
-  function reset(nextGeneration = randomBytes(12).toString('hex')) {
-    blocks.clear();
+  function reset(nextGeneration = randomBytes(12).toString('hex'), keepFrom = Infinity) {
+    for (const listener of mobileListeners.values()) {
+      clearTimeout(listener.joinTimer);
+      listener.joinTimer = null;
+    }
+    for (const seq of blocks.keys()) if (seq < keepFrom) blocks.delete(seq);
     latest = -1;
     epoch = null;
     generation = nextGeneration;
@@ -131,17 +147,20 @@ export function createBroadcastSync(input = 'http://127.0.0.1:8018/studio.ogg', 
 
   function writeMobileBlock(listener, block, frames, seq) {
     const { response } = listener;
-    if (response.destroyed) return;
-    if (response.writableLength > 2 * 1024 * 1024) {
+    if (response.destroyed || response.writableEnded) return;
+    if (response.writableLength + frames.length > mobileQueueLimit) {
       response.destroy();
       return;
     }
     if (!listener.secondsSent) {
+      clearTimeout(listener.startTimer);
       const header = Buffer.from(block.subarray(0, 42));
       header[4] = 0x80;
       header.fill(0, 12, 18);
       header[21] &= 0xf0;
       header.fill(0, 22, 42);
+      response.writeHead(200, { 'Content-Type': 'audio/flac', 'X-Accel-Buffering': 'no',
+        'Accept-Ranges': 'none' });
       response.write(header);
     }
     // Media time zero is the first sample delivered to THIS connection.
@@ -152,19 +171,66 @@ export function createBroadcastSync(input = 'http://127.0.0.1:8018/studio.ogg', 
     else audience.block(listener.id, listener.agent, frames.length, generation);
   }
 
-  function primeMobile(listener) {
-    const current = Math.floor((clock() - epoch) / second);
-    const oldest = blocks.keys().next().value;
-    if (oldest === undefined || current < oldest) return;
-    for (let seq = Math.min(current, latest); seq <= latest; seq++) {
+  function sendInitialBlocks(listener, current) {
+    if (listener.response.destroyed || listener.response.writableEnded || listener.secondsSent ||
+        mobileListeners.get(listener.id) !== listener || !blocks.has(current)) return;
+    // A boundary timer can fire even if the upstream stopped. Wait for
+    // fresh data or the retryable startup failure instead of stranding a
+    // native decoder on a partial burst with HTTP 200.
+    if (latest <= current || performance.now() - lastBlockAt > 3 * second) return;
+    if (listener.align !== null) listener.startAheadMs = epoch + current * second - clock();
+    for (let seq = current; seq <= latest; seq++) {
       const block = blocks.get(seq);
       writeMobileBlock(listener, block, mobileFrames(block), seq);
     }
   }
 
+  function primeMobile(listener) {
+    if (epoch === null || listener.joinTimer || listener.response.destroyed || listener.response.writableEnded) return;
+    const now = clock();
+    const oldest = blocks.keys().next().value;
+    if (oldest === undefined) return;
+    if (listener.align === null && now >= epoch + oldest * second) {
+      sendInitialBlocks(listener, Math.floor((now - epoch) / second));
+      return;
+    }
+    // Deliver the first complete FLAC block just before its scheduled time.
+    // Native players without seekable buffers otherwise start up to a second late.
+    const ahead = listener.align ?? 0;
+    const seq = Math.max(oldest, Math.ceil((now + ahead - epoch) / second));
+    if (seq >= latest || !blocks.has(seq)) return;
+    const expected = generation;
+    const wait = epoch + seq * second - ahead - now;
+    listener.joinTimer = setTimeout(() => {
+      listener.joinTimer = null;
+      if (generation !== expected) return primeMobile(listener);
+      sendInitialBlocks(listener, seq);
+    }, Math.max(0, Math.ceil(wait)));
+    listener.joinTimer.unref();
+  }
+
+  function failMobileStart(listener) {
+    const { response } = listener;
+    if (response.destroyed || response.writableEnded || listener.secondsSent) return;
+    response.writeHead(503, { 'Retry-After': String(retrySeconds) }).end();
+  }
+
+  function awaitMobileAudio(listener) {
+    // Commit 200 only with audio. This also covers a stalled join on an
+    // existing decoder whose first segment arrived before this request.
+    primeMobile(listener);
+    if (listener.secondsSent) return;
+    listener.startTimer = setTimeout(() => failMobileStart(listener), startupTimeout);
+    listener.startTimer.unref();
+    listener.response.once('close', () => clearTimeout(listener.startTimer));
+  }
+
   function spawnDecoder(directory) {
     return spawn('ffmpeg', [
       '-nostdin', '-hide_banner', '-loglevel', 'error', '-rw_timeout', '8000000',
+      // During silence the studio Ogg stream can take seconds to accumulate
+      // enough bytes for automatic format detection. Other inputs still probe.
+      ...(/\.ogg$/i.test(String(input).split(/[?#]/, 1)[0]) ? ['-f', 'ogg'] : []),
       '-probesize', '32768', '-analyzeduration', '0',
       // Icecast already paces a live connection. After a burst join Ogg PTS
       // may jump from zero to hours of source uptime on its second page.
@@ -186,27 +252,41 @@ export function createBroadcastSync(input = 'http://127.0.0.1:8018/studio.ogg', 
   }
 
   function readSegments(child, directory) {
+    // An upstream trickle can keep FFmpeg's socket alive without ever
+    // completing a segment. Only actual programme progress renews this timer.
+    const watchdog = setTimeout(() => child.kill('SIGKILL'), workerTimeout);
+    watchdog.unref();
+    child.once('close', () => clearTimeout(watchdog));
     const lines = createInterface({ input: child.stdout });
     lines.on('line', line => {
       if (worker !== child) return;
       const [file, from, to] = line.split(',');
       const seq = Math.round(Number(from));
-      if (!/^\d{2}\.flac$/.test(file) || !Number.isSafeInteger(seq) || seq < 0 ||
+      if (!/^\d{2}\.flac$/.test(file) || !Number.isSafeInteger(seq) || seq < 0 || !Number.isFinite(Number(to)) ||
           Math.abs(Number(to) - seq - 1) > 0.0001 || Math.abs(Number(from) - seq) > 0.0001) return;
       const now = clock();
       // A delayed arrival can still play on time using the existing buffer.
       // Re-anchor if samples are missing or their playout deadline has passed.
       try {
-        if (epoch === null || seq !== latest + 1 || epoch + seq * second <= now) {
+        const deadline = epoch + seq * second;
+        const contiguous = epoch !== null && seq === latest + 1;
+        if (!contiguous || deadline <= now || deadline > now + maxLead) {
           // A continuous FLAC connection cannot signal a new playout clock.
           // Only connections that already received frames need a fresh decoder.
           for (const listener of mobileListeners.values()) {
             if (listener.secondsSent) listener.response.destroy();
           }
-          reset();
+          // A burst already supplied usable buffered audio. Keep only whole
+          // seconds at least one second ahead on the new clock. Never retain
+          // old data across a gap or a missed deadline.
+          const keepFrom = contiguous && deadline > now ? seq + 1 - lead / second : Infinity;
+          reset(undefined, keepFrom);
+          // Keep the decoder sequence numbers. Cues and spectrum samples
+          // are relative to the first demuxed packet, not this clock reset.
           epoch = now + lead - seq * second;
         }
         const bytes = readFileSync(join(directory, file));
+        watchdog.refresh();
         blocks.set(seq, bytes);
         latest = seq;
         lastBlockAt = performance.now();
@@ -247,7 +327,10 @@ export function createBroadcastSync(input = 'http://127.0.0.1:8018/studio.ogg', 
         retryAt = performance.now() + retrySeconds * second;
         reset(null);
         cues = undefined;
-        for (const listener of mobileListeners.values()) listener.response.destroy();
+        for (const listener of mobileListeners.values()) {
+          if (listener.secondsSent) listener.response.destroy();
+          else failMobileStart(listener);
+        }
       });
       // A failed spawn has no PID, and emits error/close on a later turn.
       if (!child.pid) throw new Error('Relay decoder failed to start.');
@@ -282,18 +365,28 @@ export function createBroadcastSync(input = 'http://127.0.0.1:8018/studio.ogg', 
   function serve(request, response, path, { monitor = false, address, probe = false } = {}) {
     if (path !== '/radio-sync' && !path.startsWith('/radio-sync/')) return false;
     const mobile = /^\/radio-sync\/mobile-([a-f0-9]{32})\.(json|flac)$/.exec(path);
-    const connection = mobile ? new URLSearchParams(request.url?.split('?')[1]).get('connection') : null;
+    const params = mobile ? new URLSearchParams(request.url?.split('?')[1]) : null;
+    const connection = params?.get('connection') ?? null;
+    const attemptText = params?.get('attempt') ?? null;
+    const attempt = Number(attemptText); // Older clients omit the counter (zero).
+    const alignText = params?.get('align') ?? null;
+    const align = alignText === null ? null : Number(alignText);
     const meter = monitor ? studio : audience;
     response.setHeader('Cache-Control', 'no-store');
     response.setHeader('X-Content-Type-Options', 'nosniff');
     if (request.method !== 'GET' && request.method !== 'HEAD') {
       response.writeHead(405, { Allow: 'GET, HEAD' }).end();
-    } else if (mobile && connection !== null && !/^[a-f0-9]{32}$/.test(connection)) {
+    } else if ((connection !== null && !/^[a-f0-9]{32}$/.test(connection)) ||
+        (attemptText !== null && (!connection || !/^[1-9]\d{0,8}$/.test(attemptText))) ||
+        (alignText !== null && (!/^(0|[1-9]\d{0,2})$/.test(alignText) || align > 900))) {
       response.writeHead(400).end();
     } else if (mobile?.[2] === 'json') {
       const listener = mobileListeners.get(mobile[1]);
+      const active = listener && !listener.response.destroyed &&
+        listener.connection === connection && listener.attempt === attempt;
       response.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({
-        ...manifest(), mediaEpoch: listener && !listener.response.destroyed && listener.connection === connection ? listener.mediaEpoch ?? null : null,
+        ...manifest(), mediaEpoch: active ? listener.mediaEpoch ?? null : null,
+        startAheadMs: active ? listener.startAheadMs : undefined,
       }));
     } else if (mobile?.[2] === 'flac') {
       const id = mobile[1];
@@ -302,6 +395,13 @@ export function createBroadcastSync(input = 'http://127.0.0.1:8018/studio.ogg', 
         return true;
       }
       const existing = mobileListeners.get(id);
+      // Mobile networks may deliver an old GET after the new one has begun.
+      // Only a newer attempt may displace an active, ordered connection.
+      if (existing?.attempt && (attempt < existing.attempt ||
+          (attempt === existing.attempt && (connection !== existing.connection || !existing.response.destroyed)))) {
+        response.writeHead(409).end();
+        return true;
+      }
       const sameAddress = existing && existing.address === address;
       const addressFull = address && !sameAddress &&
         [...mobileListeners.values()].filter(listener => listener.address === address).length >= maxMobilePerAddress;
@@ -309,21 +409,18 @@ export function createBroadcastSync(input = 'http://127.0.0.1:8018/studio.ogg', 
         response.writeHead(503, { 'Retry-After': String(retrySeconds) }).end();
         return true;
       }
-      const listener = { id, connection, response, address, probe, agent: request.headers['user-agent'], secondsSent: 0 };
+      const listener = { id, connection, attempt, align, response, address, probe, agent: request.headers['user-agent'], secondsSent: 0 };
       mobileListeners.set(id, listener);
       existing?.response.destroy();
       updateIdleTimer();
       response.once('close', () => {
+        clearTimeout(listener.joinTimer);
         if (mobileListeners.get(id)?.response !== response) return;
         mobileListeners.delete(id);
         if (!probe) audience.stop(id);
         updateIdleTimer();
       });
-      response.writeHead(200, { 'Content-Type': 'audio/flac', 'X-Accel-Buffering': 'no',
-        'Accept-Ranges': 'none' });
-      response.flushHeaders();
-      // Join near the current playout deadline, with future audio already buffered.
-      primeMobile(listener);
+      awaitMobileAudio(listener);
     } else if (path === '/radio-sync') {
       if (request.method === 'GET') {
         if (!activate()) {

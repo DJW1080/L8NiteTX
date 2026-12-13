@@ -97,7 +97,7 @@ function checkOverlaps(entries) {
   }
 }
 
-export function createProgramSchedule({ directory, settingsPath, listPlaylistChoices, commit = createCommitQueue() }) {
+export function createProgramSchedule({ directory, settingsPath, listPlaylistChoices, ensureScheduledTracks, commit = createCommitQueue() }) {
   const path = join(directory, 'schedule.json');
   let cached;
 
@@ -178,6 +178,7 @@ export function createProgramSchedule({ directory, settingsPath, listPlaylistCho
         const choices = await listPlaylistChoices();
         const missing = automatic.find(({ playlistId }) => !choices.some(({ id }) => id === playlistId));
         if (missing) throw new OperationError(400, `The playlist for “${missing.title}” no longer exists. Choose another playlist or keep current playback.`);
+        await ensureScheduledTracks?.(automatic);
       }
       const updated = { ...proposed, revision: randomUUID() };
       await write({ ...updated, pictures });

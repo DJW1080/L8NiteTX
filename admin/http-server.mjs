@@ -8,7 +8,10 @@ export function createStationServer(handler) {
     // Node's requestTimeout is server-wide. Keep the shorter body deadline on
     // every other route, including when the station is served under a prefix.
     if (!req.complete && !(req.method === 'POST' && /\/transmit\/library\/upload$/.test(req.url.split('?')[0]))) {
-      const timer = setTimeout(() => req.destroy(), 300_000).unref();
+      const timer = setTimeout(() => {
+        // A streaming GET can finish parsing without its handler consuming the request.
+        if (!req.complete) req.destroy();
+      }, 300_000).unref();
       const clear = () => clearTimeout(timer);
       req.once('end', clear);
       req.once('close', clear);

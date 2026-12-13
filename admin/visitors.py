@@ -31,6 +31,10 @@ with sqlite3.connect(path, timeout=3) as db:
     db.execute("CREATE INDEX IF NOT EXISTS visitor_recency ON visitors(last_seen, id)")
     # SQLite reuses freed pages in an existing, larger file.
     db.execute(f"PRAGMA max_page_count={budget // page_size}")
+    if operation == "expire" and db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='visitor_admissions'").fetchone():
+        db.execute("PRAGMA secure_delete=ON")
+        db.execute("DELETE FROM visitor_admissions WHERE started <= ?", (int(argument) - window_ms,))
     if operation == "record":
         batch = json.loads(argument)
         last_id = db.execute("SELECT last_id FROM visitor_totals").fetchone()[0]

@@ -1,7 +1,7 @@
 settings.log.file := false
 settings.log.stdout := true
-# Use the native streaming WAV decoder for the talk channel, without file probing.
-settings.decoder.mime_types.wav := list.append(settings.decoder.mime_types.wav(), ["audio/x-l8nite-talk"])
+# Decode browser microphone and stereo line-in PCM directly from their streaming WAV headers.
+settings.decoder.mime_types.wav := list.append(settings.decoder.mime_types.wav(), ["audio/x-l8nite-talk", "audio/x-l8nite-line-in"])
 settings.harbor.bind_addrs := ["127.0.0.1"]
 settings.server.socket := true
 settings.server.socket.path := "/run/l8nite-tx/control.sock"
@@ -14,6 +14,8 @@ studio_password = string.trim(file.contents("#{credentials}/studio"))
 
 off_air = "/var/lib/l8nite-tx/state/off-air"
 enabled = ref(not file.exists(off_air))
+publishing = ref(false)
+handover_at = ref(0.)
 
 library = "/var/lib/l8nite-tx/music"
 music = playlist(id="music", mode="randomize", library)
@@ -64,14 +66,16 @@ pending_repeat = ref(-1)
 updating_playlist = ref(false)
 selection_known = ref(true)
 
+def track_exists(path) = file.exists(path) and not file.is_directory(path) end
+
 def next_ordered_track() =
   selected = selection()
   if updating_playlist() or selected.id == "" then
     null()
   else
-    paths = list.filter(file.exists, remaining())
+    paths = list.filter(track_exists, remaining())
     wrapping = list.is_empty(paths) and selected.repeat
-    paths = if wrapping then list.filter(file.exists, selected.tracks) else paths end
+    paths = if wrapping then list.filter(track_exists, selected.tracks) else paths end
     if list.is_empty(paths) then
       null()
     else
@@ -106,12 +110,23 @@ def clear_ordered_queue() =
   list.iter(request.destroy, queued)
 end
 
+def can_apply_playlist(selected) =
+  previous = selection()
+  # Library rotation and repeat-only changes do not replace the ordered tracks.
+  selected.id == "" or
+    (selected.id == previous.id and selected.revision == previous.revision) or
+    list.exists(track_exists, selected.tracks)
+end
+
 def apply_playlist(selected) =
   previous = selection()
+  changing = selected.id != previous.id or selected.revision != previous.revision
+  # Arm the fallback before changing the source or clearing its prefetched request.
+  if changing and enabled() and publishing() then handover_at := time() end
   updating_playlist := true
   selection_known := false
   selection := selected
-  if selected.id != previous.id or selected.revision != previous.revision then
+  if changing then
     clear_ordered_queue()
     if null.defined(ordered.current()) then ordered.skip() end
     remaining := selected.tracks
@@ -184,8 +199,16 @@ def transmitter_level(arg) =
   end
 end
 bus = amplify(id="programme_master", override=null(), {float_of_int(master_level()) / 100.}, mix)
-program = switch(track_sensitive=false, [({enabled()}, bus)])
-publishing = ref(false)
+# A queue replacement can leave the audio bus briefly unready. Preserve the
+# existing Icecast connection for that gap, giving programme audio priority.
+def bridging_handover() =
+  age = time() - handover_at()
+  enabled() and publishing() and age >= 0. and age < 0.5
+end
+program = switch(track_sensitive=false, [
+  ({enabled()}, bus),
+  (bridging_handover, blank())
+])
 broadcast_started_at = ref((null() : float?))
 
 def remember_broadcast_start() =
@@ -335,6 +358,7 @@ end
 def transmitter_stop(_) =
   file.touch(off_air)
   enabled := false
+  handover_at := 0.
   broadcast_started_at := null()
   "ok"
 end
@@ -365,8 +389,11 @@ end
 
 def playlist_reload(_) =
   try
-    apply_playlist(read_playlist())
-    "ok"
+    selected = read_playlist()
+    if can_apply_playlist(selected) then
+      apply_playlist(selected)
+      "ok"
+    else "invalid" end
   catch _ do
     updating_playlist := false
     "invalid"
@@ -383,7 +410,7 @@ def scheduled_start(args) =
     if not in_window() then "expired"
     else
       candidate = read_playlist_file("/var/lib/l8nite-tx/playlists/scheduled.json")
-      if candidate.id == "" or candidate.revision != ticket.revision then "invalid"
+      if candidate.id == "" or candidate.revision != ticket.revision or not can_apply_playlist(candidate) then "invalid"
       elsif not in_window() then "expired"
       else
         apply_playlist(candidate)

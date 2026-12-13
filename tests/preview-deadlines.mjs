@@ -19,25 +19,27 @@ const mobile = digit => '/radio-sync/mobile-' + digit.repeat(32) + '.flac';
 
 describe('live preview upstream deadlines', { concurrency: true }, () => {
   let directory, origin, upstream, preview;
-  let coldHeadersAt;
+  let coldRequestedAt;
 
   before(async () => {
     directory = await mkdtemp(join(tmpdir(), 'l8nite-preview-deadlines-'));
     const tone = join(directory, 'studio.ogg');
     const encoded = spawnSync('ffmpeg', ['-nostdin', '-loglevel', 'error', '-f', 'lavfi', '-i',
-      'sine=frequency=440', '-t', '10', '-c:a', 'flac', '-f', 'ogg', tone]);
+      'sine=frequency=440', '-t', '18', '-c:a', 'flac', '-f', 'ogg', tone]);
     assert.equal(encoded.status, 0, encoded.stderr?.toString());
     const relay = createBroadcastSync(tone);
     upstream = createServer((request, response) => {
       if (request.url === mobile('a')) {
         assert.equal(request.headers['user-agent'], phone);
         relay(request, response, request.url);
-        assert.ok(response.headersSent);
-        coldHeadersAt = performance.now();
+        assert.equal(response.headersSent, false, 'cold requests must be able to return a retry status');
+        coldRequestedAt = performance.now();
       } else if (request.url === mobile('b') || request.url === mobile('c')) {
         response.writeHead(200, { 'Content-Type': 'audio/flac' });
         response.flushHeaders();
         if (request.url === mobile('b')) response.write('fLaC');
+      } else if (request.url.startsWith('/radio-sync/mobile-' + 'd'.repeat(32) + '.')) {
+        response.end(request.url);
       } else if (request.url === '/station.json') {
         response.writeHead(200, { 'Content-Type': 'application/json' }).end('{"mount":"/studio.ogg"}');
       } else if (request.url !== '/radio-sync') {
@@ -87,7 +89,7 @@ describe('live preview upstream deadlines', { concurrency: true }, () => {
   }
 
   it('decodes FLAC when the first phone starts a cold relay', async () => {
-    const response = await get(mobile('a'), 14000);
+    const response = await get(mobile('a'), 20000);
     assert.equal(response.status, 200);
     const reader = response.body.getReader();
     const chunks = [];
@@ -96,7 +98,7 @@ describe('live preview upstream deadlines', { concurrency: true }, () => {
       while (length < 16384) {
         const { done, value } = await reader.read();
         assert.ok(!done);
-        if (!length) assert.ok(performance.now() - coldHeadersAt > 5000, 'expected a cold first audio block');
+        if (!length) assert.ok(performance.now() - coldRequestedAt > 9000, 'expected a cold first audio block');
         chunks.push(value);
         length += value.length;
       }
@@ -107,6 +109,17 @@ describe('live preview upstream deadlines', { concurrency: true }, () => {
       '-t', '0.1', '-f', 's16le', 'pipe:1'], { input: Buffer.concat(chunks) });
     assert.equal(decoded.status, 0, decoded.stderr?.toString());
     assert.equal(decoded.stdout.length, 4410 * 2 * 2);
+  });
+
+  it('forwards the mobile alignment hint and attempt on both audio and clock requests', async () => {
+    const query = '?connection=' + 'f'.repeat(32) + '&attempt=2';
+    for (const path of [mobile('d'), mobile('d').replace('.flac', '.json')]) {
+      for (const hint of ['', '&align=0', '&align=150', '&align=900']) {
+        const target = path + query + hint;
+        const response = await get(target + '&unrelated=value', 5000);
+        assert.equal(await response.text(), target);
+      }
+    }
   });
 
   it('cuts off a mobile stream that stalls after the first bytes', async () => {
@@ -120,8 +133,8 @@ describe('live preview upstream deadlines', { concurrency: true }, () => {
 
   it('bounds the wait for first audio even after early success headers', async () => {
     const started = performance.now();
-    await assert.rejects(async () => (await get(mobile('c'), 15500)).arrayBuffer(), { name: 'TypeError' });
-    assert.ok(performance.now() - started >= 11000);
+    await assert.rejects(async () => (await get(mobile('c'), 21500)).arrayBuffer(), { name: 'TypeError' });
+    assert.ok(performance.now() - started >= 17000);
   });
 
   it('keeps the five-second timeout for ordinary manifest requests', async () => {

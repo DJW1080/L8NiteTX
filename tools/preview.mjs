@@ -12,6 +12,11 @@ import { createAdminHandler, icecastStatus, stationBasePath } from '../admin/ser
 
 const directory = fileURLToPath(new URL('../public/', import.meta.url));
 const port = Number(process.env.PORT ?? 4173);
+// An isolated preview can leave 8005 available for the desktop encoder's SSH tunnel.
+const studioInputPort = Number(process.env.L8NITE_PREVIEW_INPUT_PORT ?? 8005);
+if (!Number.isInteger(studioInputPort) || studioInputPort < 1 || studioInputPort > 65535) {
+  throw new Error('L8NITE_PREVIEW_INPUT_PORT must be a valid TCP port.');
+}
 const stationBase = stationBasePath();
 const livePreview = process.argv.includes('--live');
 const liveOrigin = process.env.L8NITE_PREVIEW_ORIGIN || 'https://l8nitetx.com';
@@ -49,7 +54,7 @@ const blockPath = /^\/radio-sync\/[a-f0-9]{24}\/\d{1,10}\.flac$/;
 const spectrumPath = /^\/radio-sync\/[a-f0-9]{24}\/\d{1,10}\.spectrum$/;
 const mobilePath = /^\/radio-sync\/mobile-([a-f0-9]{32})\.flac$/;
 const upstreamIdleMs = 5000;
-const mobileFirstAudioMs = 12000;
+const mobileFirstAudioMs = 18000;
 const mirrorAudience = createSyncAudience();
 const mirrorStudio = createSyncAudience();
 const mirrorMobile = new Map();
@@ -90,6 +95,7 @@ const handleAdmin = createAdminHandler({
   monitorHistory: !livePreview,
   runStudio: true,
   microphoneEnabled: !livePreview,
+  studioInputPort,
   getStatus: livePreview ? mirrorStatus : undefined,
   previewAudience: livePreview ? previewConnections : undefined,
   monitorNotice: livePreview ? (monitorKey ? 'Preview monitor · excluded from upstream public listener counts.' :
@@ -104,6 +110,8 @@ const icecastRoutes = new Map([
   ['/radio-status', '/status-json.xsl'],
 ]);
 const types = {
+  '.cmd': 'application/octet-stream',
+  '.deb': 'application/vnd.debian.binary-package',
   '.css': 'text/css; charset=utf-8',
   '.html': 'text/html; charset=utf-8',
   '.jpg': 'image/jpeg',
@@ -111,6 +119,7 @@ const types = {
   '.json': 'application/json; charset=utf-8',
   '.mp3': 'audio/mpeg',
   '.png': 'image/png',
+  '.py': 'application/octet-stream',
   '.webp': 'image/webp',
   '.svg': 'image/svg+xml',
 };
@@ -161,8 +170,11 @@ function proxyStation(request, response, pathname, meter = mirrorAudience) {
   if (livePreview && pathname === '/radio-sync') return void proxyManifest(request, response, url, headers, meter);
   const params = new URL(request.url, 'http://localhost').searchParams;
   const joinId = params.get('join');
-  if (/^\/radio-sync\/mobile-[a-f0-9]{32}\.(?:flac|json)$/.test(pathname) && params.has('connection')) {
-    url.searchParams.set('connection', params.get('connection'));
+  if (/^\/radio-sync\/mobile-[a-f0-9]{32}\.(?:flac|json)$/.test(pathname)) {
+    // The relay validates the same join parameters for the audio and its clock.
+    for (const name of ['connection', 'attempt', 'align']) {
+      if (params.has(name)) url.searchParams.set(name, params.get(name));
+    }
   }
   if (blockPath.test(pathname) && /^[a-f0-9]{32}$/.test(joinId)) url.searchParams.set('join', joinId);
   const transport = url.protocol === 'https:' ? requestLiveStation : requestIcecast;
@@ -220,7 +232,7 @@ function proxyStation(request, response, pathname, meter = mirrorAudience) {
     upstream.setTimeout(upstreamIdleMs, timedOut);
   }
   if (mobileId) {
-    // A cold relay sends headers while it buffers the first playable block.
+    // Allow startup until the first audio bytes, even if headers arrive earlier.
     firstAudioTimer = setTimeout(timedOut, mobileFirstAudioMs);
     upstream.once('close', () => clearTimeout(firstAudioTimer));
   } else {

@@ -1,4 +1,4 @@
-import { confirmOperation, transmitRequest } from './transmit-api.js?v=show-pictures';
+import { confirmOperation, transmitRequest } from './transmit-api.js?v=studio-guard';
 import { showDescription, showPictureSource } from './schedule.js?v=show-pictures';
 import { createPager } from './pagination.js';
 

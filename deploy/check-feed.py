@@ -9,6 +9,7 @@ import json
 import math
 import re
 import secrets
+import select
 import socket
 import subprocess
 import sys
@@ -50,12 +51,13 @@ class Endpoint:
             return f"X-L8Nite-Feed-Check: {self.probe_ticket}\n".encode("ascii")
         return b""
 
-    def command(self, path, seconds=3, size=1024 * 1024, *, response_info=False):
+    def command(self, path, seconds=3, size=1024 * 1024, *, response_info=False, streaming=False):
         url = urljoin(self.origin, path)
         require(url.startswith(self.site), "Listener URL leaves the configured station origin.")
         headers = ["--header", "@-"] if self.header_input(path) else []
         result_options = ["--write-out", "\n%{http_code} %{content_type}"] if response_info else ["--fail"]
-        return ["curl", "-q", "--silent", "--show-error", *result_options, "--noproxy", "*",
+        buffering = ["--no-buffer"] if streaming else []
+        return ["curl", "-q", "--silent", "--show-error", *result_options, *buffering, "--noproxy", "*",
                 "--resolve", self.resolve, "--max-time", str(seconds), "--max-filesize", str(size),
                 "--header", "Cache-Control: no-cache", "--user-agent", "L8Nite-TX-deploy/1", *headers, "--", url]
 
@@ -168,20 +170,27 @@ def station_state(active, transmitter):
     raise ProbeError("Icecast and Liquidsoap have not confirmed a consistent station state.")
 
 
-def preflight():
+def preflight(*, restarting=False):
     local = Endpoint("http://127.0.0.1:8018")
-    return station_state(mounts(local.json("status-json.xsl")), transmitter_status())
+    active = mounts(local.json("status-json.xsl"))
+    source = transmitter_status()
+    if restarting and source == "studio":
+        raise ProbeError("A live studio source is connected. Finish the AUX or DJ set before restarting.")
+    return station_state(active, source)
 
 
 def decoder(codec, seconds):
-    # Count actual decoded samples. Silence is valid broadcast audio.
+    # Require native stereo s16 at 44.1 kHz. Automatic resampling or
+    # downmixing would turn an incorrectly configured feed into a pass.
+    strict = ["-noauto_conversion_filters"] if codec == "flac" else []
     return ["ffmpeg", "-nostdin", "-v", "error", "-xerror", "-probesize", "32",
-            "-analyzeduration", "0", "-f", codec, "-i", "pipe:0", "-map", "0:a:0",
-            "-t", str(seconds), "-ac", "1", "-ar", "8000", "-f", "s16le", "pipe:1"]
+            "-analyzeduration", "0", *strict, "-f", codec, "-i", "pipe:0", "-map", "0:a:0",
+            "-t", str(seconds), "-ac", "2", "-ar", "44100", "-f", "s16le", "pipe:1"]
 
 
 def decoded(result, pcm, seconds):
-    require(result == 0 and len(pcm) == seconds * 16000, "The listener route did not decode to the expected audio duration.")
+    require(result == 0 and len(pcm) == seconds * 44100 * 2 * 2,
+            "The listener route did not decode to the expected duration in 44.1 kHz 16-bit stereo.")
 
 
 def current_clock(stamp):
@@ -221,7 +230,7 @@ def desktop_block(endpoint):
     data = manifest(endpoint)
     epoch = data["epoch"]
     require(type(epoch) in (float, int) and 0 <= data["first"] <= data["last"]
-            and -1000 < epoch + data["last"] * 1000 - data["serverMs"] < 7500,
+            and -1000 < epoch + data["last"] * 1000 - data["serverMs"] <= 10500,
             "The desktop stream has no current playable block.")
     path = f'radio-sync/{data["generation"]}/{data["last"]}.flac'
     result = subprocess.run(decoder("flac", 1), input=endpoint.fetch(path), capture_output=True, timeout=4)
@@ -231,7 +240,9 @@ def desktop_block(endpoint):
 
 @contextmanager
 def stream(endpoint, path):
-    reader = subprocess.Popen(endpoint.command(path, seconds=24, size=5 * 1024 * 1024),
+    # A whole second of digital silence compresses to a few hundred bytes.
+    # Pass each write through to the decoder without waiting for curl to fill stdout.
+    reader = subprocess.Popen(endpoint.command(path, seconds=36, size=5 * 1024 * 1024, streaming=True),
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     try:
         with reader.stdin:
@@ -245,12 +256,13 @@ def stream(endpoint, path):
 
 def check_mobile(endpoint):
     path = "radio-sync/mobile-" + secrets.token_hex(16)
+    query = "?connection=" + secrets.token_hex(16) + "&attempt=1&align=150"
     joined = time.time() * 1000
-    with stream(endpoint, path + ".flac") as reader:
+    with stream(endpoint, path + ".flac" + query) as reader:
         # Keep the GET open so the timing route samples this very connection.
-        deadline = time.monotonic() + 12
+        deadline = time.monotonic() + 18
         while True:
-            first = endpoint.json(path + ".json")
+            first = endpoint.json(path + ".json" + query)
             if first.get("mediaEpoch") is not None:
                 break
             require(reader.poll() is None and time.monotonic() < deadline, "Mobile stream has no timing anchor.")
@@ -258,14 +270,18 @@ def check_mobile(endpoint):
         epoch = first["mediaEpoch"]
         require(type(epoch) in (float, int) and current_clock(first["serverMs"])
                 and joined - 1500 <= epoch <= first["serverMs"] + 1000, "Stale mobile timing anchor.")
-        # The join buffer holds at most about six seconds. Eight seconds of
-        # decoded samples also exercise ongoing delivery on the same GET.
-        audio = subprocess.run(decoder("flac", 8), stdin=reader.stdout, capture_output=True, timeout=14)
-        decoded(audio.returncode, audio.stdout, 8)
+        require(select.select([reader.stdout], [], [], max(0, deadline - time.monotonic()))[0]
+                and time.monotonic() <= deadline and reader.poll() is None,
+                "No mobile audio arrived within the startup deadline.")
+        # The initial burst can contain twelve blocks. Insist on subsequent
+        # audio on this same connection, including when checking a rollback.
+        audio = subprocess.run(decoder("flac", 13), stdin=reader.stdout, capture_output=True, timeout=17)
+        decoded(audio.returncode, audio.stdout, 13)
         time.sleep(0.15)
-        later = endpoint.json(path + ".json")
+        later = endpoint.json(path + ".json" + query)
         require(reader.poll() is None and later["mediaEpoch"] == epoch and current_clock(later["serverMs"])
-                and later["serverMs"] > first["serverMs"], "Mobile stream or timing stopped advancing.")
+                and later["serverMs"] > first["serverMs"] and later["generation"] == first["generation"]
+                and later["last"] > first["last"], "Mobile stream or timing stopped advancing.")
 
 
 def verify(endpoint, expected, previous=False):
@@ -286,13 +302,15 @@ def verify(endpoint, expected, previous=False):
                 decoded(audio.returncode, audio.stdout, 2)
     elif observed == "on-air":
         require(mount in active, "Current broadcast mount is absent.")
+        # A manifest request also starts the worker. Exercise a first mobile
+        # join before any desktop check can mask a cold-start failure.
+        check_mobile(endpoint)
         first = desktop_block(endpoint)
         time.sleep(1.1)
         later = desktop_block(endpoint)
         require(later["generation"] == first["generation"] and later["epoch"] == first["epoch"]
                 and later["last"] > first["last"] and later["serverMs"] > first["serverMs"],
                 "Desktop timeline did not advance.")
-        check_mobile(endpoint)
     else:
         data = manifest(endpoint)
         require(data["epoch"] is None and data["last"] == -1, "Offline relay still advertises audio.")
@@ -314,6 +332,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
     commands.add_parser("preflight", help="Print the confirmed station state; unknown exits nonzero.")
+    commands.add_parser("safe-to-restart", help="Confirm a consistent state and refuse an active studio input.")
     pages = commands.add_parser("pages", help="Verify the player document and the unauthenticated studio through Nginx.")
     pages.add_argument("origin")
     pages.add_argument("index", type=Path)
@@ -326,6 +345,8 @@ def main():
     try:
         if args.action == "preflight":
             print(retry(preflight, 12))
+        elif args.action == "safe-to-restart":
+            print(preflight(restarting=True))
         elif args.action == "pages":
             endpoint = Endpoint(args.origin)
             index = args.index.read_bytes()

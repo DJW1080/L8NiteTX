@@ -1,5 +1,5 @@
 import { formatUptime } from './radio-clock.js';
-import { transmitRequest } from './transmit-api.js';
+import { transmitRequest } from './transmit-api.js?v=studio-guard';
 import { createPager } from './pagination.js';
 import { renderAudience } from './audience.js?v=known-counts';
 

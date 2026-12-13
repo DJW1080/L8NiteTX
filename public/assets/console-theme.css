@@ -12,7 +12,11 @@
   --key-accent: var(--accent);
   --control-accent: var(--key-accent);
   --key-ink: #04111c;
-  --bar-colour: #44e478;
+  /* The analyser uses eight base rows, three high rows and three peak rows. */
+  --bar-colour: var(--accent);
+  --bar-high: #55ffbb;
+  --bar-peak: #efffff;
+  --bar-peak-name: White;
   --frame: #214457;
 }
 [data-theme="ultraviolet"] {
@@ -25,6 +29,10 @@
   --accent: #dc75ff;
   --key-accent: #c754fa;
   --control-accent: #e85df9;
+  --bar-colour: #aa80ff;
+  --bar-high: var(--control-accent);
+  --bar-peak: #ffb8d7;
+  --bar-peak-name: Pink;
   --frame: #463054;
 }
 [data-theme="amber"] {
@@ -35,6 +43,9 @@
   --text: #fff4db;
   --muted: #dec89f;
   --accent: #ffbf45;
+  --bar-high: #ff8c2e;
+  --bar-peak: #ff5545;
+  --bar-peak-name: Red;
   --frame: #564129;
 }
 [data-theme="phosphor"] {
@@ -45,6 +56,9 @@
   --text: #daffe2;
   --muted: #acd7b6;
   --accent: #64f778;
+  --bar-high: #d7ff55;
+  --bar-peak: #ffc244;
+  --bar-peak-name: Gold;
   --frame: #205333;
 }
 [data-theme="neon"] {
@@ -58,6 +72,9 @@
   --secondary-accent: #ff57bd;
   --swatch-middle: var(--accent);
   --control-accent: #ff37ac;
+  --bar-high: #b18bff;
+  --bar-peak: var(--control-accent);
+  --bar-peak-name: Pink;
   --frame: #19516e;
 }
 [data-theme="l8nite"] {
@@ -70,6 +87,10 @@
   --accent: #ffbe84;
   --secondary-accent: #ff98ad;
   --control-accent: #ffbb78;
+  --bar-colour: var(--control-accent);
+  --bar-high: var(--secondary-accent);
+  --bar-peak: #df8bff;
+  --bar-peak-name: Lilac;
   --receiver-control: var(--control-accent);
   --receiver-control-text: #2a1928;
   --frame: #714659;
@@ -83,6 +104,10 @@
   --muted: #bcccf0;
   --accent: #c7fa52;
   --secondary-accent: #a4d8ff;
+  --bar-colour: var(--secondary-accent);
+  --bar-high: #42ffd1;
+  --bar-peak: var(--accent);
+  --bar-peak-name: Lime;
   --receiver-control: var(--accent);
   --receiver-control-text: #10163a;
   --frame: #576fb1;
@@ -98,6 +123,10 @@
   --accent: #006657;
   --secondary-accent: #226a60;
   --control-accent: #8bd8b9;
+  --bar-colour: #5fd3b2;
+  --bar-high: #8aeaff;
+  --bar-peak: #fff3cf;
+  --bar-peak-name: Cream;
   --receiver-control: #167765;
   --receiver-control-text: white;
   --key-accent: #9edfc6;
@@ -130,7 +159,10 @@
   --muted: #415e76;
   --accent: #006b9d;
   --key-accent: #35caff;
-  --bar-colour: #087cd0;
+  --bar-colour: #087fbe;
+  --bar-high: #008a80;
+  --bar-peak: #193868;
+  --bar-peak-name: Navy;
   --frame: #b1c7d7;
 }
 :root, :where(.theme-swatches)[data-theme], :root[data-theme="light"] {
@@ -185,6 +217,10 @@
   --screen-accent: #83dcff;
   --screen-rule: #34434f;
   --key-accent: #72d8fd;
+  --bar-colour: var(--key-accent);
+  --bar-high: #ffe087;
+  --bar-peak: #ff746c;
+  --bar-peak-name: Red;
   --key-ink: #092333;
   --button-top: #98e4ff;
   --button-base: #5ac4ed;

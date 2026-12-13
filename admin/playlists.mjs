@@ -37,6 +37,7 @@ function validSaved(value) {
     value.every((entry) => entry && validPlaylistId(entry.id) &&
       (entry.revision === undefined || validPlaylistId(entry.revision) ||
         (typeof entry.revision === 'string' && trackIdPattern.test(entry.revision))) &&
+      (entry.creation === undefined || (validPlaylistId(entry.creation?.id) && trackIdPattern.test(entry.creation.hash))) &&
       validName(entry.name) && Array.isArray(entry.tracks) && entry.tracks.length <= maxTracks &&
       entry.tracks.every(validTrack)) && new Set(value.map(({ id }) => id)).size === value.length;
 }
@@ -135,6 +136,32 @@ export function createPlaylists({ directory, libraryPath, listTracks, commit, co
     for (const candidate of library.byId.values()) {
       if (candidate !== named && candidate.bytes === ref.bytes &&
           await identify(candidate) === ref.digest) return candidate;
+    }
+  }
+
+  // Called under the shared write lock. Resolve renamed and duplicate recordings
+  // by the same identity rules as playout, without publishing any pins.
+  async function ensureScheduledTracks(shows, excludingId, choices) {
+    const assignments = new Map(shows.filter(s => s.playlistId).map(s => [s.playlistId, s.title]));
+    if (!assignments.size) return;
+    const available = await library();
+    const excluded = available.byId.get(excludingId);
+    if (excluded) {
+      available.byId.delete(excludingId);
+      available.byName.delete(excluded.name);
+    }
+    const digests = new Map();
+    const identify = t => cached(digests, t.id, () => recordings.identify(t));
+    for (const entry of choices ?? await saved()) {
+      if (!assignments.has(entry.id)) continue;
+      let playable = false, affected = !excludingId;
+      for (const ref of entry.tracks) {
+        if (await resolveTrack(ref, available, identify)) { playable = true; break; }
+        if (excluded && (ref.digest ? ref.bytes === excluded.bytes && ref.digest === await identify(excluded) : ref.id === excludingId)) affected = true;
+      }
+      if (affected && !playable) {
+        throw new OperationError(409, `“${entry.name}” needs at least one available track for “${assignments.get(entry.id)}”. Add a track or change the schedule first.`);
+      }
     }
   }
 
@@ -248,7 +275,7 @@ export function createPlaylists({ directory, libraryPath, listTracks, commit, co
       autoRepeat: live?.repeat ?? null };
   }
 
-  async function save(input, id) {
+  async function save(input, id, readSchedule) {
     const name = typeof input?.name === 'string' ? input.name.trim() : null;
     const trackIds = input?.trackIds;
     if (!validName(name)) throw new OperationError(400, 'Choose a playlist name of up to 80 characters.');
@@ -259,6 +286,20 @@ export function createPlaylists({ directory, libraryPath, listTracks, commit, co
 
     return commit(async () => {
       const entries = await saved();
+      // Store the submission fingerprint with the playlist in one rename.
+      // It survives a restart and later edits without exposing the creation key.
+      let creation;
+      if (!id && input.creationId !== undefined) {
+        if (!validPlaylistId(input.creationId)) throw new OperationError(400, 'Invalid playlist creation ID.');
+        creation = { id: input.creationId, hash: createHash('sha256').update(JSON.stringify([name, trackIds])).digest('hex') };
+        const previous = entries.find(entry => entry.creation?.id === creation.id);
+        if (previous) {
+          if (previous.creation.hash !== creation.hash) {
+            throw new OperationError(409, 'This submission already created a different version. Review the saved playlist before editing it.');
+          }
+          return { id: previous.id, message: 'Playlist saved.' };
+        }
+      }
       const index = entries.findIndex((entry) => entry.id === id);
       if (id && index === -1) throw missingPlaylist();
       if (id && input.revision !== playlistRevision(entries[index])) {
@@ -277,16 +318,21 @@ export function createPlaylists({ directory, libraryPath, listTracks, commit, co
         if (!track) throw new OperationError(409, 'A selected track is no longer in the library. Refresh and try again.');
         tracks.push(track);
       }
-      const playlist = { id: id ?? randomUUID(), name, tracks, revision: randomUUID() };
+      const playlist = { id: id ?? randomUUID(), name, tracks, revision: randomUUID(),
+        creation: creation ?? entries[index]?.creation };
+      if (id && readSchedule) {
+        const assigned = (await readSchedule()).entries.filter(show => show.playlistId === id);
+        if (assigned.length) await ensureScheduledTracks(assigned, undefined, [playlist]);
+      }
       const selected = id ? (await active()).id === id : false;
       if (index === -1) entries.push(playlist);
       else entries[index] = playlist;
       await writeState(savedFile, entries);
-      return { message: selected ? 'Playlist saved. Play it again to apply the changes.' : 'Playlist saved.' };
+      return { id: playlist.id, message: selected ? 'Playlist saved. Play it again to apply the changes.' : 'Playlist saved.' };
     });
   }
 
-  async function remove(id, readSchedule) {
+  async function remove(id, readSchedule, revision) {
     return commit(async () => {
       const [entries, current, schedule] = await Promise.all([saved(), active(), readSchedule()]);
       const remaining = entries.filter((entry) => entry.id !== id);
@@ -294,6 +340,9 @@ export function createPlaylists({ directory, libraryPath, listTracks, commit, co
       const referenced = schedule.entries.filter(show => show.playlistId === id);
       if (referenced.length) {
         throw new OperationError(409, `Reassign or remove this playlist in the published schedule first: ${referenced.map(show => '“' + show.title + '”').join(', ')}.`);
+      }
+      if (revision !== playlistRevision(entries.find(entry => entry.id === id))) {
+        throw new OperationError(409, 'This playlist changed. Review the updated tracks before confirming deletion again.');
       }
       const live = await liveSelection();
       if (current.id === id || live?.id === id) {
@@ -478,5 +527,5 @@ export function createPlaylists({ directory, libraryPath, listTracks, commit, co
       return record.playlistId === null || ['studio', 'rotation', 'waiting'].includes(await command('tx.status').catch(() => null));
     },
   });
-  return { list, memberships, choices, save, remove, active, activate, withScheduledPlayout, switches, repeat, migrate, commit };
+  return { list, memberships, choices, ensureScheduledTracks, save, remove, active, liveSelection, activate, withScheduledPlayout, switches, repeat, migrate, commit };
 }

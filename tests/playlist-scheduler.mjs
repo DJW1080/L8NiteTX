@@ -78,7 +78,7 @@ test('legacy shows round-trip, and publishing rejects a stale, invalid, missing 
   await assert.rejects(playlists.remove(playlistId, schedule.get), /The night show/);
   const cleared = await schedule.save({ ...saved, entries: [{ ...show, playlistId: null }] });
   assert.deepEqual(cleared.entries, [{ title: 'The night show', start: '23:00', end: '01:00' }]);
-  await playlists.remove(playlistId, schedule.get);
+  await playlists.remove(playlistId, schedule.get, (await playlists.list()).playlists[0].revision);
   await assert.rejects(schedule.save({ ...cleared, entries: [show] }), /no longer exists/);
 });
 
@@ -129,12 +129,13 @@ test('publishing and deleting cannot orphan an assignment in either commit order
   await assert.rejects(deletion, /The night show.*Morning/);
 
   const deleting = gate(), finish = gate();
+  const original = (await playlists.list()).playlists.find(entry => entry.id === playlistId);
   const removal = playlists.remove(playlistId, async () => {
     const current = await schedule.get();
     deleting.open();
     await finish.waiting;
     return current;
-  });
+  }, original.revision);
   await deleting.waiting;
   const staleAssignment = schedule.save({ ...updated, entries: saved.entries });
   finish.open();
@@ -441,4 +442,46 @@ test('two open Playlist tabs retain conflicting drafts and refresh external sour
   await two.getByRole('link', { name: 'Playlist', exact: true }).click();
   await source.filter({ hasText: /^Broadcast source · Library rotation$/ }).waitFor();
   assert.deepEqual(commands, ['tx.scheduled_start', 'tx.playlist', 'tx.playlist']);
+});
+
+for (const delayed of [false, true]) {
+  test('a first assignment crossing the boundary is ' + (delayed ? 'recorded as missed' : 'played once'), async t => {
+    const { directory, playlists, schedule, saved, commands } = await fixture(t);
+    const [show] = saved.entries;
+    const unassigned = await schedule.save({ ...saved, entries: [{ ...show, playlistId: null }] });
+    const beforePublish = gate(), release = gate();
+    const publisher = createProgramSchedule({ directory, commit: playlists.commit, listPlaylistChoices: async () => {
+      beforePublish.open();
+      await release.waiting;
+      return playlists.choices();
+    } });
+    const publishing = publisher.save({ ...unassigned, entries: [show] });
+    await beforePublish.waiting;
+    let now = Date.parse('2026-12-08T12:00:00Z');
+    const worker = createPlaylistScheduler({ directory, playlists, schedule, now: () => now, log: () => {} });
+    const tick = worker.tick();
+    await new Promise(resolve => setTimeout(resolve, 75));
+    if (delayed) now += 60001;
+    release.open();
+    await Promise.all([publishing, tick]);
+    await worker.tick();
+    assert.deepEqual(commands, delayed ? [] : ['tx.scheduled_start']);
+    assert.equal((await worker.status()).state, delayed ? 'missed' : 'started');
+  });
+}
+
+test('empty playlists, unavailable files and edits removing the last scheduled recording are blocked', async t => {
+  const { directory, playlists, saved, schedule, library, playlistId } = await fixture(t);
+  const publication = createProgramSchedule({ directory, commit: playlists.commit,
+    listPlaylistChoices: playlists.choices, ensureScheduledTracks: playlists.ensureScheduledTracks });
+  const empty = await playlists.save({ name: 'Unfinished', trackIds: [] });
+  const revision = (await playlists.list()).playlists.find(entry => entry.id === playlistId).revision;
+  const [show] = saved.entries;
+  await assert.rejects(publication.save({ ...saved, entries: [{ ...show, playlistId: empty.id }] }), /available track/);
+  await assert.rejects(playlists.save({ revision, name: 'No tracks', trackIds: [] }, playlistId, schedule.get), /available track/);
+  await assert.rejects(playlists.ensureScheduledTracks(saved.entries, library[0].id), /available track/);
+  assert.deepEqual(await schedule.get(), saved);
+  library.length = 0;
+  await assert.rejects(publication.save(saved), /available track/);
+  await assert.rejects(playlists.activate({ playlistId }), /no available tracks/);
 });

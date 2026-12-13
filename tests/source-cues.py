@@ -23,8 +23,8 @@ class SourceCues(unittest.TestCase):
                 (root / name).mkdir()
             for name in ['icecast-source', 'microphone', 'studio']:
                 (root / 'credentials' / name).write_text('test')
-            # Both files deliberately finish in the middle of a Liquidsoap frame.
-            for title, level, samples in [('Alpha', '0.21', 48533), ('Beta', '0.41', 103799)]:
+            # Each file deliberately finishes in the middle of a Liquidsoap frame.
+            for title, level, samples in [('Alpha', '0.21', 48533), ('Beta', '0.41', 103799), ('Gamma', '0.61', 126007)]:
                 subprocess.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', f'aevalsrc={level}:s=44100',
                                 '-af', f'atrim=end_sample={samples}', '-metadata', 'title=' + title,
                                 '-metadata', 'artist=Fixture', '-c:a', 'flac', str(root / 'music' / (title + '.flac'))], check=True)
@@ -34,7 +34,7 @@ class SourceCues(unittest.TestCase):
             active_file.write_text(json.dumps(original))
             sink.bind(('127.0.0.1', 0))
             sink.listen(1)
-            sink.settimeout(35)
+            sink.settimeout(.25)
             harbor.bind(('127.0.0.1', 0))
             harbor_port = harbor.getsockname()[1]
             harbor.close()
@@ -47,17 +47,23 @@ class SourceCues(unittest.TestCase):
                 f'at = if file.exists("{expire_marker}") and selection().revision == ticket.revision then ticket.deadline else time() end\n      at >= ticket.deadline')
             config += '\nserver.register(namespace="fixture", "library", fun (_) -> json.stringify(known_entries()))\n'
             (root / 'station.liq').write_text(config)
-            ogg = bytearray()
+            streams = []
+            finished = threading.Event()
 
             def capture():
-                client, _ = sink.accept()
-                with client, client.makefile('rb') as data:
-                    self.assertTrue(data.readline().startswith(b'SOURCE /studio.ogg '))
-                    while data.readline().strip():
-                        pass
-                    client.sendall(b'HTTP/1.0 200 OK\r\n\r\n')
-                    while chunk := data.read(4096):
-                        ogg.extend(chunk)
+                while not finished.is_set():
+                    try:
+                        client, _ = sink.accept()
+                    except TimeoutError:
+                        continue
+                    with client, client.makefile('rb') as data:
+                        self.assertTrue(data.readline().startswith(b'SOURCE /studio.ogg '))
+                        while data.readline().strip():
+                            pass
+                        streams.append(bytearray())
+                        client.sendall(b'HTTP/1.0 200 OK\r\n\r\n')
+                        while chunk := data.read(4096):
+                            streams[-1].extend(chunk)
 
             def command(name):
                 with socket.socket(socket.AF_UNIX) as client:
@@ -71,6 +77,9 @@ class SourceCues(unittest.TestCase):
                             raise ConnectionError('control socket closed')
                         result.extend(part)
                     return result.split(b'\nEND')[0].strip()
+
+            def schedule(revision, deadline):
+                return command('tx.scheduled_start ' + json.dumps(dict(revision=revision, deadline=deadline)))
 
             capture_thread = threading.Thread(target=capture, daemon=True)
             capture_thread.start()
@@ -94,6 +103,34 @@ class SourceCues(unittest.TestCase):
 
                 try:
                     state = snapshot(lambda rows: len({r['sample'] for r in rows}) >= 5, 50)
+                    # Reopening the Icecast source would strand active mobile listeners.
+                    def handover(title, previous):
+                        current = snapshot(lambda rows: len(streams) != 1 or (
+                            rows and rows[0]['title'] == title and rows[0]['sample'] > previous['sample']), 5)
+                        self.assertEqual(len(streams), 1, 'Icecast reconnected during playlist switch')
+                        self.assertEqual(current['session'], state['session'])
+                        self.assertEqual(current['zero'], state['zero'])
+                        return current['cues'][0]
+
+                    scheduled_file = root / 'playlists/scheduled.json'
+                    scheduled = dict(id=str(uuid4()), revision=str(uuid4()), repeat=True,
+                                     tracks=[str(root / 'music/Gamma.flac')])
+                    scheduled_file.write_text(json.dumps(scheduled))
+                    self.assertEqual(schedule(scheduled['revision'], int(time.time()) + 30), b'ok')
+                    gamma = handover('Gamma', state['cues'][0])
+                    self.assertEqual(command('tx.playlist'), b'ok')  # Restore the original file manually.
+                    alpha = handover('Alpha', gamma)
+
+                    missing = {**scheduled, 'tracks': [str(root / 'music/Missing.flac'), str(root / 'music')]}
+                    scheduled_file.write_text(json.dumps(missing))
+                    self.assertEqual(schedule(missing['revision'], int(time.time()) + 30), b'invalid')
+                    active_file.write_text(json.dumps(missing))
+                    self.assertEqual(command('tx.playlist'), b'invalid')
+                    active_file.write_text(json.dumps(original))
+                    self.assertEqual(json.loads(command('tx.selection'))['id'], original['id'])
+                    beta = handover('Beta', alpha)
+                    self.assertEqual(beta['sample'] - alpha['sample'], 48533)
+
                     with subprocess.Popen(['ffmpeg', '-v', 'error', '-nostdin', '-re', '-f', 'lavfi', '-i',
                             'sine=r=44100', '-c:a', 'libmp3lame', '-content_type', 'audio/mpeg',
                             '-f', 'mp3', f'icecast://source:test@127.0.0.1:{harbor_port}/studio'],
@@ -169,10 +206,7 @@ class SourceCues(unittest.TestCase):
                     self.assertEqual((restored['activePlaylistId'], restored['requestedPlaylistId'], restored['autoRepeat'],
                                       restored['selectionStatus']), (original['id'], original['id'], True, 'confirmed'))
                     candidate = {**replacement, 'revision': str(uuid4())}
-                    (root / 'playlists/scheduled.json').write_text(json.dumps(candidate))
-
-                    def schedule(revision, deadline):
-                        return command('tx.scheduled_start ' + json.dumps(dict(revision=revision, deadline=deadline)))
+                    scheduled_file.write_text(json.dumps(candidate))
 
                     self.assertEqual(schedule(candidate['revision'], int(time.time()) - 1), b'expired')
                     self.assertEqual(schedule(str(uuid4()), int(time.time()) + 30), b'invalid')
@@ -181,23 +215,30 @@ class SourceCues(unittest.TestCase):
                     expire_marker.touch()
                     self.assertEqual(schedule(candidate['revision'], int(time.time()) + 30), b'selected-expired')
                     self.assertEqual(command('tx.status'), b'stopped')
+                    self.assertEqual(len(streams), 1)
                     self.assertEqual(json.loads(command('tx.selection')), public_selection(candidate))
                     expire_marker.unlink()
                     self.assertEqual(schedule(candidate['revision'], int(time.time()) + 30), b'ok')
                     self.assertEqual(json.loads(command('tx.selection')), public_selection(candidate))
                     self.assertNotEqual(command('tx.status'), b'stopped')
+                    restarted = snapshot(lambda rows: bool(rows), 6)
+                    self.assertNotEqual(restarted['session'], state['session'])
+                    self.assertEqual(len(streams), 2)
                 finally:
                     process.terminate()
                     process.wait(timeout=10)
-            capture_thread.join(timeout=3)
+                    finished.set()
+                    capture_thread.join(timeout=3)
             decoded = subprocess.run(['ffmpeg', '-v', 'error', '-i', 'pipe:0', '-f', 's16le', '-ac', '2', 'pipe:1'],
-                                     input=ogg, capture_output=True, check=True)
+                                     input=streams[0], capture_output=True, check=True)
             pcm = array.array('h', decoded.stdout)[::2]
             self.assertGreater(len(pcm), 230000)
             observed = [i for i in range(1, len(pcm)) if abs(pcm[i] - pcm[i-1]) > 2000]
             expected = sorted({r['sample'] - state['zero'] for r in state['cues'] if r['sample'] > state['zero']})
             self.assertEqual(observed[:3], expected[:3])
             self.assertEqual([expected[1] - expected[0], expected[2] - expected[1]], [103799, 48533])
+            for cue in (gamma, alpha, beta):
+                self.assertIn(cue['sample'] - state['zero'], observed, cue['title'])
 
 
 if __name__ == '__main__':

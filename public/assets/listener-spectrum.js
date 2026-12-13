@@ -96,7 +96,7 @@ export function mountListenerSpectrum(figure, syncUrl, position) {
   function sync() {
     reset();
     if (phase === 'playing' && visible && !document.hidden) render();
-    else label(phase === 'loading' ? 'Buffering' : 'Standby');
+    else label(phase === 'retry' ? 'Interrupted' : phase === 'loading' ? 'Buffering' : 'Standby');
   }
 
   const observer = new IntersectionObserver(([entry]) => { visible = entry.isIntersecting; sync(); });

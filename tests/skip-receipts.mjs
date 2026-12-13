@@ -64,3 +64,52 @@ test('disconnected transmitter returns an uncertain outcome and a retry cannot r
   assert.equal((await skip.start(id)).state, 'unconfirmed');
   assert.equal(count, 1);
 });
+
+for (const command of [{ action: 'start' }, { action: 'stop' }, { action: 'level', level: 63 }]) {
+  test(command.action + ' expires in queue and a lost acknowledgement cannot replay across a restart', async t => {
+    const file = await fixture(t);
+    let at = Date.now(), unblock, sent = 0, stops = 0;
+    const queue = createCommitQueue();
+    const barrier = queue(() => new Promise(resolve => { unblock = resolve; }));
+    const receipt = () => createSkipReceipts(file, queue, async (deadline, request) => {
+      assert.deepEqual(request, command);
+      assert.ok(deadline > at);
+      if (++sent === 1) throw new Error('lost acknowledgement');
+      return 'ok';
+    }, () => at);
+    const ledger = receipt();
+    const next = () => at + '-' + randomUUID();
+    const expired = next();
+    const submitted = ledger.start(expired, command);
+    assert.equal((await ledger.status(expired, command)).state, 'pending');
+    at += 11000;
+    unblock();
+    await barrier;
+    assert.equal((await submitted).state, 'expired');
+    assert.equal(sent, 0);
+    const lost = next();
+    assert.equal((await ledger.start(lost, command)).state, 'unconfirmed');
+    assert.equal((await receipt().start(lost, command)).state, 'unconfirmed');
+    assert.equal((await receipt().status(lost, command)).state, 'unconfirmed');
+    const different = command.action === 'level' ? { action: 'level', level: 95 } : { action: 'skip' };
+    await assert.rejects(receipt().start(lost, different), { status: 409 });
+    assert.equal(sent, 1);
+    const id = next();
+    const first = await ledger.start(id, command, () => stops++);
+    assert.equal(first.state, 'confirmed');
+    assert.deepEqual(await receipt().start(id, command, () => stops++), first);
+    assert.equal(sent, 2);
+    assert.equal(stops, command.action === 'stop' ? 1 : 0);
+  });
+}
+
+test('a historic command whose receipt was evicted is never reported as unsent', async t => {
+  const file = await fixture(t);
+  let at = Date.now();
+  const ledger = createSkipReceipts(file, createCommitQueue(), async () => 'ok', () => at);
+  const cmd = { action: 'stop' }, id = at + '-' + randomUUID();
+  await ledger.start(id, cmd);
+  at += 86400001;
+  await ledger.start(at + '-' + randomUUID(), { action: 'start' });
+  assert.equal((await ledger.status(id, cmd)).state, 'unconfirmed');
+});

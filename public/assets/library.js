@@ -1,5 +1,5 @@
 import { displayTrack, findTracks } from './track-search.js';
-import { confirmOperation, transmitRequest } from './transmit-api.js';
+import { confirmOperation, transmitRequest } from './transmit-api.js?v=studio-guard';
 import { uploadTrack } from './upload.js';
 import { createPager } from './pagination.js';
 
@@ -366,8 +366,23 @@ input.addEventListener('change', () => {
   uploadFiles(files);
 });
 loadLibrary();
-window.addEventListener('hashchange', loadMemberships);
+// Another operator may have uploaded or deleted tracks while we were away.
+// Preserve the current filters and let the pager clamp a removed last page.
+let returnTimer;
+function refreshOnReturn() {
+  clearTimeout(returnTimer);
+  if (location.hash !== '#library' || document.hidden) {
+    membershipVersion++;
+    return;
+  }
+  returnTimer = setTimeout(() => {
+    if (!busy) loadLibrary({ background: Boolean(maxBytes) });
+    loadMemberships();
+  }, 50);
+}
+window.addEventListener('hashchange', refreshOnReturn);
 window.addEventListener('studio-library-changed', loadMemberships);
 window.addEventListener('studio-playlists-changed', loadMemberships);
-document.addEventListener('visibilitychange', loadMemberships);
+document.addEventListener('visibilitychange', refreshOnReturn);
+window.addEventListener('focus', refreshOnReturn);
 loadMemberships();

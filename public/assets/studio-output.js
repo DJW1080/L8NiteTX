@@ -1,4 +1,6 @@
-import { transmitRequest } from './transmit-api.js';
+import { studioCommand } from './studio-commands.js';
+const levelRequest = studioCommand('Level', ['level']);
+let clock;
 
 const audio = document.querySelector('[data-monitor-audio]');
 const volume = document.querySelector('[data-monitor-volume]');
@@ -14,12 +16,14 @@ let editing = false;
 let saving = false;
 
 function displayLevel() {
-  master.disabled = saving || confirmed === null;
+  master.disabled = saving || Boolean(levelRequest.pending) || confirmed === null;
   masterValue.textContent = confirmed === null ? 'Unavailable' : master.value + '%';
-  apply.disabled = master.disabled || Number(master.value) === confirmed;
+  apply.textContent = levelRequest.pending ? 'Check level status' : 'Apply to broadcast';
+  apply.disabled = saving || (!levelRequest.pending && (master.disabled || Number(master.value) === confirmed));
 }
 
-export function showMaster(level) {
+export function showMaster(level, stationClock) {
+  clock = stationClock;
   if (saving) return;
   confirmed = Number.isInteger(level) && level >= 0 && level <= 100 ? level : null;
   if (confirmed === null) editing = false;
@@ -34,19 +38,24 @@ master.addEventListener('input', () => {
 document.querySelector('[data-master-form]').addEventListener('submit', async event => {
   event.preventDefault();
   if (apply.disabled) return;
+  const checking = Boolean(levelRequest.pending);
   saving = true;
   displayLevel();
   try {
-    const result = await transmitRequest('control', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ action: 'level', level: Number(master.value) }) });
-    confirmed = result.masterLevel;
-    editing = false;
-    feedback.textContent = result.message;
+    const result = await levelRequest.run({ action: 'level', level: Number(master.value) }, clock.now());
+    if (result.state === 'confirmed') {
+      if (!checking) confirmed = result.masterLevel;
+      if (confirmed !== null) master.value = confirmed;
+      editing = false;
+    }
+    feedback.textContent = checking && result.state === 'confirmed'
+      ? 'Previous level change confirmed. Checking the current level.' : result.message;
   } catch (error) {
-    feedback.textContent = error.message;
+    feedback.textContent = levelRequest.pending ? 'Check level status before sending another change.' : error.message;
   } finally {
     saving = false;
     displayLevel();
+    if (checking) window.dispatchEvent(new Event('l8nite:source-refresh'));
   }
 });
 

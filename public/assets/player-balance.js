@@ -1,5 +1,5 @@
 // A balance control attenuates one channel without folding it into the other.
-export function createStereoBalance(context, value = 0) {
+export function createStereoBalance(context, value = 0, output = context.destination) {
   const input = context.createGain();
   input.channelCount = 2;
   input.channelCountMode = 'explicit';
@@ -14,7 +14,7 @@ export function createStereoBalance(context, value = 0) {
   split.connect(right, 1);
   left.connect(merge, 0, 0);
   right.connect(merge, 0, 1);
-  merge.connect(context.destination);
+  merge.connect(output);
   return {
     input,
     set(value) {
@@ -108,8 +108,8 @@ export function mountPlayerBalance(control, AudioEngine) {
     source = undefined;
   }
   return {
-    desktopOutput(context) {
-      graph = createStereoBalance(context, value);
+    desktopOutput(context, output) {
+      graph = createStereoBalance(context, value, output);
       return graph.input;
     },
     attachNative(audio) {

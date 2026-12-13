@@ -42,7 +42,13 @@ die() { echo "$*" >&2; exit 1; }
 
 case "$1" in
 backup)
+    # Keep the installed release stable until the entire archive has been read.
+    exec 9>>/run/l8nite-tx-install.lock
+    flock -sn 9 || die 'An installation is in progress. Retry the backup when it finishes.'
     [[ -d "$config" ]] || die "Station configuration missing: $config"
+    for pending in /var/backups/l8nite-full-update.pending "$config"/{pending-static-update.json,update-pending}; do
+        [[ ! -e "$pending" && ! -L "$pending" ]] || die 'Recover the interrupted station update before taking a backup.'
+    done
     # Store relative paths. Include the actual vhost file as well as its enablement link.
     paths=()
     add() {
@@ -71,6 +77,14 @@ backup)
 import sqlite3, sys
 with sqlite3.connect("file:" + sys.argv[1] + "?mode=ro", uri=True) as src, sqlite3.connect(sys.argv[2]) as dest:
     src.backup(dest)
+    # Admission buckets protect the running service for five minutes only.
+    # Rebuild the private snapshot to remove old scopes from free pages too.
+    dest.execute("PRAGMA journal_mode=DELETE")
+    dest.execute("DROP TABLE IF EXISTS visitor_admissions")
+    dest.commit()
+    dest.execute("VACUUM")
+    if dest.execute("PRAGMA quick_check").fetchone() != ("ok",):
+        raise SystemExit("Visitor snapshot failed SQLite verification.")
 PYSQL
         chown --reference="/$visitor_file" -- "$snapshot/$visitor_file"
         extra=(-C "$snapshot" "$visitor_file")
@@ -111,8 +125,8 @@ PYSQL
         # Check the actual archive the operator will restore, including old
         # installations that still publish the schedule in station.json.
         result=0
-        python3 -IB - "$archive" "${library#/}" "$before" "${studio_files[@]#/}" <<'PYCHECK' || result=$?
-import json, sys, tarfile
+        python3 -IB - "$archive" "${library#/}" "${config#/}" "$before" "${studio_files[@]#/}" <<'PYCHECK' || result=$?
+import hashlib, json, posixpath, sys, tarfile
 
 def document(archive, name, default):
     try:
@@ -123,7 +137,7 @@ def document(archive, name, default):
         raise SystemExit("Expected a regular configuration file in the backup: " + name)
     return json.load(archive.extractfile(member))
 
-path, library, revisions, *files = sys.argv[1:]
+path, library, config, revisions, *files = sys.argv[1:]
 with tarfile.open(path, 'r:gz') as archive:
     members = set(archive.getnames())
     if any((name in members) != (revision != 'absent') for name, revision in zip(files, revisions.splitlines())):
@@ -135,6 +149,33 @@ with tarfile.open(path, 'r:gz') as archive:
     ids = {playlist['id'] for playlist in playlists}
     if any(show.get('playlistId') and show['playlistId'] not in ids for show in shows):
         raise SystemExit("A published show refers to a missing playlist. Review its assignment in the studio.")
+    manifest = document(archive, config + '/release-manifest.json', None)
+    if manifest is not None:
+        for installed, expected in manifest['installed'].items():
+            # The admin tree is supplied by the matching release, not this archive.
+            if not installed.startswith(('/etc/', '/' + config + '/')):
+                continue
+            name = installed.lstrip('/')
+            if expected is None and name not in members:
+                continue
+            seen = set()
+            while name in members and name not in seen:
+                seen.add(name)
+                member = archive.getmember(name)
+                if member.isfile():
+                    check = hashlib.sha256()
+                    with archive.extractfile(member) as source:
+                        for chunk in iter(lambda: source.read(1 << 20), b''):
+                            check.update(chunk)
+                    if check.hexdigest() != expected:
+                        raise SystemExit('Configuration differs from the installed release: ' + installed)
+                    break
+                if not (member.issym() or member.islnk()):
+                    raise SystemExit('Unexpected managed entry in backup: ' + installed)
+                base = posixpath.dirname(name) if member.issym() else ''
+                name = posixpath.normpath(posixpath.join('/', base, member.linkname)).lstrip('/')
+            else:
+                raise SystemExit('Missing managed file or unresolved link in backup: ' + installed)
 PYCHECK
         if (( result == 75 )); then continue; fi
         if (( result != 0 )); then exit "$result"; fi

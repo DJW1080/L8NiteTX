@@ -84,13 +84,27 @@ test('live relay keeps a single timeline and every sample across the ninth-secon
   serve({ method: 'GET', headers: {} }, rejected, '/radio-sync/mobile-' + 'e'.repeat(32) + '.flac', { address: 'fixture-c' });
   let retired = false;
   late.destroy = () => { retired = true; };
-  const replacement = Object.assign(new EventEmitter(), {setHeader() {}, writeHead() {}, flushHeaders() {}, write() {}});
-  const query = '?connection=' + 'f'.repeat(32);
+  const replacement = Object.assign(new EventEmitter(), {setHeader() {}, writeHead() {}, flushHeaders() {}, write() {},
+    destroy() { this.destroyed = true; }});
+  const query = '?connection=' + 'f'.repeat(32) + '&attempt=2';
   serve({ method: 'GET', headers: {}, url: lateRoute + query }, replacement, lateRoute, { address: 'fixture-c' });
   assert.equal(retired, true);
   late.emit('close');
   assert.equal(anchor(lateId).mediaEpoch, null, 'retired requests cannot read the replacement clock');
-  assert.ok(anchor(lateId, query).mediaEpoch);
+  const currentEpoch = anchor(lateId, query).mediaEpoch;
+  assert.ok(currentEpoch);
+  for (const [suffix, expected] of [
+    ['?connection=' + 'a'.repeat(32) + '&attempt=1', 409],
+    ['?connection=' + 'a'.repeat(32) + '&attempt=2', 409],
+    [query, 409], ['', 409], ['?attempt=3', 400],
+    ['?connection=' + 'f'.repeat(32) + '&attempt=2.5', 400],
+  ]) {
+    const stale = { setHeader() {}, writeHead(status) { assert.equal(status, expected); return this; }, end() {} };
+    serve({ method: 'GET', headers: {}, url: lateRoute + suffix }, stale, lateRoute, { address: 'fixture-c' });
+    assert.ok(!replacement.destroyed);
+    assert.equal(anchor(lateId, query).mediaEpoch, currentEpoch);
+  }
+  assert.equal(anchor(lateId, query.replace('attempt=2', 'attempt=1')).mediaEpoch, null);
   assert.ok(serve.audience().ids.includes(lateId));
   replacement.emit('close');
   assert.equal(anchor(lateId).mediaEpoch, null);
@@ -146,7 +160,7 @@ test('a late consecutive FLAC block retires the old phone and anchors its replac
   const dir = await mkdtemp(join(tmpdir(), 'l8nite-late-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const input = join(dir, 'input.ogg');
-  ffmpeg(['-f', 'lavfi', '-i', 'anoisesrc=r=44100:seed=372', '-t', '17', '-ac', '2',
+  ffmpeg(['-f', 'lavfi', '-i', 'anoisesrc=r=44100:seed=372', '-t', '26', '-ac', '2',
     '-c:a', 'flac', '-sample_fmt', 's16', '-f', 'ogg', input]);
   let offset = 0;
   const clock = () => performance.timeOrigin + performance.now() + offset;
@@ -170,13 +184,13 @@ test('a late consecutive FLAC block retires the old phone and anchors its replac
   const manifest = () => JSON.parse(read('/radio-sync'));
   const timing = q => JSON.parse(read(route + '.json', q));
   async function until(check) {
-    const deadline = performance.now() + 10000;
+    const deadline = performance.now() + 17000;
     while (!check()) { assert.ok(performance.now() < deadline, 'relay deadline exceeded'); await delay(30); }
   }
   const old = connect(q1);
   await until(() => old.parts.length > 1);
   const before = manifest(), delivered = old.parts.length;
-  offset += 6500;
+  offset += 10500;
   await until(() => old.destroyed);
   const reset = manifest();
   assert.equal(reset.first, before.last + 1, 'the reset was caused by a late consecutive block');

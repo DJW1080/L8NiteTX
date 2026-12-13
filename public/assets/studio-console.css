@@ -1,5 +1,18 @@
-@import url('./console-theme.css?v=neon-library');
-@import url('./spectrum.css?v=daylight-white');
+@import url('./console-theme.css?v=spectrum-palettes');
+@import url('./spectrum.css?v=spectrum-palettes');
+
+.unlock-notice:not(:empty) {
+  position: fixed; z-index: 20; inset: max(16px, env(safe-area-inset-top)) auto auto 50%;
+  transform: translateX(-50%); display: grid; gap: 4px; width: max-content; max-width: calc(100% - 28px);
+  padding: 12px 18px; border: 1px solid var(--accent); border-radius: 6px; text-align: center;
+  background: var(--surface); color: var(--text); box-shadow: 0 6px 20px #0005;
+  font-size: 14px; font-weight: 650; pointer-events: none;
+}
+.unlock-confetti { position: fixed; inset: 0; z-index: 21; overflow: hidden; pointer-events: none; }
+.unlock-confetti i { position: absolute; left: 50%; top: 60px; width: 7px; height: 12px; border-radius: 2px; opacity: 0; background: var(--accent); }
+.unlock-confetti i:nth-child(3n+1) { background: #ffb44d; }
+.unlock-confetti i:nth-child(3n+2) { background: #ff73aa; width: 8px; height: 8px; border-radius: 50%; }
+@media (prefers-reduced-motion: reduce) { .unlock-confetti { display: none; } }
 
 body { font-family: "Segoe UI", Roboto, Arial, sans-serif; background: var(--page); }
 .transmit-shell, .sign-in-page .transmit-header { width: min(1256px, calc(100% - 56px)); }
@@ -218,3 +231,28 @@ body { font-family: "Segoe UI", Roboto, Arial, sans-serif; background: var(--pag
   .library-table th:last-child, .library-table td:has([data-remove-track])) {
   display: none;
 }
+
+.pc-source, .encoder-install { padding-block: 14px; }
+.pc-source { border-bottom: 1px solid var(--line); }
+.pc-source h3, .encoder-install h3 { margin: 0 0 8px; font-size: 16px; }
+.pc-source p, .encoder-install p { margin: 6px 0; }
+.pc-input-picker { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 5px 8px; max-width: 560px; margin: 12px 0; }
+.pc-input-picker label { grid-column: 1 / -1; }
+.pc-input-picker select { min-width: 0; width: 100%; font: inherit; }
+.pc-input-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.encoder-install a.button { margin-block: 4px; }
+.encoder-install details { margin-top: 12px; }
+.encoder-install code { overflow-wrap: anywhere; }
+[data-studio-role="viewer"] [data-pc-source], .encoder-install [hidden] { display: none; }
+
+.session-warning:not([hidden]) {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 10px 14px;
+  border: 1px solid var(--line-strong);
+  background: var(--screen);
+}
+.session-warning span { flex: 1 1 240px; font-size: 14px; }

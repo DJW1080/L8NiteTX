@@ -16,6 +16,14 @@ Liquidsoap mixes the programme and sends the stereo signal to a private Icecast 
 
 Follow the [five-lesson build course](docs/build-course.md) to make a browser audio player, run the listener locally, deploy the broadcast services, and put your first scheduled show on air. Each lesson gives you a result to check before moving on.
 
+## Screenshots
+
+Captured on the [live station](https://l8nitetx.com/) on 14 December 2026.
+
+![L8Nite TX desktop listener with the now-playing panel, stereo spectrum, and playback controls](docs/screenshots/listener-desktop.webp)
+
+[View the mobile listener screenshot](docs/screenshots/listener-mobile.webp).
+
 ## Install at l8nitetx.com
 
 Point `l8nitetx.com` at the Ubuntu server and make TCP ports 80 and 443 reachable. Extract the release to a staging folder and run these commands there. The installer copies the app to `/srv/l8nitetx`.
@@ -165,15 +173,17 @@ The original tracks in `samples/` are available to upload if you want to use the
 
 ### Listen in sync across devices
 
-Open the station website on each phone or computer and press play. Phones automatically use native stereo FLAC playback when supported, including when the screen locks or another app is open. Each native connection receives a clock anchor for its first FLAC sample. The player compares the phone’s media position with station time and corrects drift toward the same timeline as desktop. A suspended phone can recheck timing when the browser wakes. Bluetooth and speaker hardware can add output delay. Some iPhones use the hardware volume buttons in this mode.
+Open the station website on each phone or computer and press Play. On iPhone and iPad, the player uses the studio monitor’s playback method with public FLAC blocks. It plays through one media element and controls volume and balance before the sound reaches that element. The player does not need a studio login. If the browser cannot start this output, tap **Retry** to try continuous FLAC where supported. The phone may require hardware volume buttons in this mode. Android continues to use continuous FLAC where supported. Screen lock and background playback depend on the phone and browser.
 
-One FFmpeg relay reads the private lossless `/studio.ogg` mount while listeners are active. The station publishes one-second stereo FLAC blocks with shared deadlines about five seconds after each block is ready. The player samples the server clock, schedules audio in advance and rejoins the current position after a short stall. Network asymmetry and unreported speaker latency can affect the audible alignment. After a prolonged outage the player offers a retry.
+One FFmpeg relay reads the private lossless `/studio.ogg` mount while listeners are active. It schedules one-second stereo FLAC blocks for playback about **nine seconds** after each block is ready. This gives mobile decoders more time to buffer quiet passages and adds about four seconds to the previous studio-to-listener delay. The first listener after an idle period may wait while the relay fills. The on-screen **Buffer** meter shows how much audio the device reports locally. Its reading can vary across browsers. A dash means the browser does not report a buffer size.
+
+For continuous FLAC playback, the relay times delivery of the first block to allow for the browser's startup delay. The player compares the phone’s media position against the station clock and checks again after waking. If the browser ignores speed corrections, the player can rejoin with adjusted timing. **Rejoin live** is also available if the player detects a persistent delay. Bluetooth, speaker hardware and uneven network delays can still affect alignment.
 
 If the station settings fail to load, the page retries automatically and offers a **Retry** button. A phone that loses its audio connection also retries with a fresh timing reference. Confirming **Stop** cancels the pending connection. If the browser requires a new tap, use **Retry** to resume.
 
 To measure speaker delay on a physical phone and PC through startup, lock and reconnect, follow the [two-channel recording procedure](docs/phone-alignment.md).
 
-While listening, Now Playing uses the position of the audio playing on that device to select the title, cover and elapsed time. Before pressing Play, the page shows the current studio information. In the live preview, a phone can wait up to 12 seconds for its first audio bytes. Once audio begins, a five-second stall ends the proxy connection so the player can reconnect.
+While listening, Now Playing uses the position of the audio playing on that device to select the title, cover and elapsed time. Before pressing Play, the page shows the current studio information. In the live preview, a phone can wait up to 18 seconds for its first audio bytes. Once audio begins, a five-second stall ends the preview proxy connection so the player can reconnect.
 
 The listener uses the public `/radio-sync` timeline and `/radio-sync/<generation>/<sequence>.flac` blocks. The supplied Nginx routes send both to the admin service. Keep the timeline uncached. All audiences using the same station should reach the same timeline producer. The standalone preview produces a local timeline. The live mirror forwards the published station timeline and blocks. Icecast counts the relay as one connection; individual synced clients fetch their audio from the web server.
 
@@ -317,6 +327,18 @@ ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:8005:127.0.0.1:8005 your-user@ra
 ```
 
 Configure an Icecast-compatible encoder to send MP3 to host `127.0.0.1`, port `8005`, mount `/studio` and username `source`. On the server, `sudo cat /etc/l8nite-tx/studio` displays the generated studio password. With the transmitter enabled, the live input takes over after buffering and the rotation resumes after the encoder disconnects. [Liquidsoap live input examples](https://www.liquidsoap.info/doc-2.2.5/cookbook#dynamic-input-with-harbor)
+
+### Broadcast from a PC line input
+
+In **Transmit → Signal routing → Programme source**, sign in as an operator on the PC connected to your audio equipment. Click **Find inputs** and allow recording-device access. Choose the line-in or USB device and click **Broadcast selected input**. To change devices, choose another input and click **Switch input**. **Release PC input** hands the programme back to the station. The browser sends stereo audio through the authenticated studio connection. Keep the tab open while using it. Disconnect any external studio encoder before taking over.
+
+For a broadcast that can continue with the tab closed, use **Desktop encoder** on the same page. On **Windows 11**, open the downloaded installer and accept any dependency prompts. On **Linux Mint**, open the downloaded Debian package in Package Installer and choose **Install Package**. Browsers can identify Linux without revealing the distribution, so the Mint package checks the distribution during installation. Launch **L8Nite TX Line-In Encoder** from your applications menu, enter the station SSH login, then choose the recording input and enter the studio source password. The standalone encoder sends stereo MP3 at 320 kbps and 44.1 kHz over the SSH tunnel. Press Ctrl+C to release it. Source changes made on the web page apply to the browser's own broadcast.
+
+If the desktop encoder reports **HTTP 401** after you select an input, the tunnel reached the studio and the studio rejected the source login. At the encoder password prompt, use the station's credential from `/etc/l8nite-tx/studio`. The SSH password opens the tunnel. The **Find inputs** button in the browser uses your signed-in studio operator session.
+
+On Windows 11, you can check the physical connection before going on air. Open **Settings → System → Sound → Input**, select the line-in or USB device and run **Start test** while the source plays. If the device works there but the encoder cannot open it, check **Settings → Privacy & security → Microphone → Let desktop apps access your microphone**. [Microsoft input testing guide](https://support.microsoft.com/en-us/windows/hardware/drivers/how-to-set-up-and-test-microphones-in-windows) · [Windows microphone permissions](https://support.microsoft.com/en-us/windows/privacy/turn-on-app-permissions-for-your-microphone-in-windows)
+
+After changing the native Python files, Windows installer template or Mint package metadata, run `python3 tools/build-encoder-installers.py` before packaging the station release.
 
 ### Check the broadcast
 

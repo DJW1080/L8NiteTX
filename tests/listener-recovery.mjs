@@ -18,7 +18,7 @@ const playwright = await import(process.env.L8NITE_PLAYWRIGHT || 'playwright').c
 const options = { skip: playwright ? false : 'requires Playwright and Chrome for native FLAC', timeout: 75000 };
 const publicFiles = new URL('../public/', import.meta.url);
 
-async function openStation(t, handle = () => false) {
+async function openStation(t, handle = () => false, device = 'Pixel 7') {
   const server = createServer(async (request, response) => {
     const path = new URL(request.url, 'http://localhost').pathname;
     if (handle(path, response, request)) return;
@@ -42,7 +42,7 @@ async function openStation(t, handle = () => false) {
   t.after(() => { server.closeAllConnections(); return new Promise(resolve => server.close(resolve)); });
   const browser = await playwright.chromium.launch({ channel: 'chrome', args: ['--mute-audio'] });
   t.after(() => browser.close());
-  const page = await browser.newPage(playwright.devices['Pixel 7']);
+  const page = await browser.newPage(playwright.devices[device]);
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
   t.after(() => assert.deepEqual(errors, []));
@@ -101,7 +101,7 @@ test('station settings exhaust a bounded retry budget and a manual retry starts 
 function flac(seconds) {
   const result = spawnSync('ffmpeg', ['-nostdin', '-loglevel', 'error', '-f', 'lavfi', '-i',
     'sine=frequency=440:sample_rate=44100', '-ac', '2', '-t', String(seconds),
-    '-c:a', 'flac', '-f', 'flac', 'pipe:1'], { maxBuffer: 8 * 1024 * 1024 });
+    '-c:a', 'flac', '-sample_fmt', 's16', '-frame_size', '4410', '-f', 'flac', 'pipe:1'], { maxBuffer: 8 * 1024 * 1024 });
   assert.equal(result.status, 0, result.stderr?.toString());
   return result.stdout;
 }
@@ -137,11 +137,46 @@ test('repeated native failures in the background stop at the retry limit', optio
   assert.equal(await page.evaluate(() => window.playAttempts), 5);
 });
 
+test('two consecutive stalled native joins expose Retry after one automatic reconnect', options, async t => {
+  const { page, origin } = await openStation(t, (path, response) => {
+    if (!path.endsWith('.flac')) return false;
+    response.writeHead(200, { 'Content-Type': 'audio/flac' });
+    response.flushHeaders();
+    return true;
+  });
+  await page.addInitScript(() => {
+    window.players = [];
+    HTMLMediaElement.prototype.play = function() {
+      window.players.push(this);
+      return new Promise(() => {});
+    };
+  });
+  await page.clock.install();
+  await page.goto(origin);
+  const main = page.locator('#listen');
+  const retry = main.locator('[data-retry=""]');
+  await main.locator('[data-play]').click();
+  for (let i = 0; i < 2; i++) {
+    await page.clock.fastForward(20000);
+    await page.clock.fastForward(1000);
+    assert.equal(await page.evaluate(() => window.players.length), i * 2 + 2);
+    assert.equal(await retry.isVisible(), false);
+    await page.clock.fastForward(20000);
+    assert.equal(await retry.isVisible(), true);
+    await page.clock.fastForward(60000);
+    assert.equal(await page.evaluate(() => window.players.length), i * 2 + 2, 'waits for a tap');
+    if (!i) await retry.click();
+  }
+  assert.equal(await page.evaluate(() => new Set(window.players).size), 1);
+  assert.equal(await page.evaluate(() => window.players[0].hasAttribute('src')), false);
+});
+
 test('a phone recovers settings and native FLAC, honors Stop, and accepts a gesture after OS rejection', options, async t => {
   const short = flac(3), long = flac(90);
   const streams = new Map();
-  const timeReads = new Set();
+  const timeReads = new Map();
   const listenerIds = [];
+  const streamAttempts = new Map();
   let interrupt;
   let settings = 0;
   const { page, origin } = await openStation(t, (path, response, request) => {
@@ -149,14 +184,17 @@ test('a phone recovers settings and native FLAC, honors Stop, and accepts a gest
     const match = path.match(/^\/radio-sync\/mobile-([a-f0-9]{32})\.(flac|json)$/);
     if (!match) return false;
     const [, listener, extension] = match;
-    const id = new URL(request.url, 'http://localhost').searchParams.get('connection');
+    const query = new URL(request.url, 'http://localhost').searchParams;
+    const id = query.get('connection');
     assert.match(id, /^[a-f0-9]{32}$/);
     if (extension === 'json') {
       const mediaEpoch = streams.get(id);
-      if (mediaEpoch) timeReads.add(id);
+      if (mediaEpoch) timeReads.set(id, query.get('attempt'));
       response.end(JSON.stringify({ mediaEpoch: mediaEpoch ?? null, serverMs: Date.now() }));
     } else {
       listenerIds.push(listener);
+      // Some native decoders repeat an identical HTTP request after losing a socket.
+      streamAttempts.set(id, query.get('attempt'));
       streams.set(id, Date.now());
       response.writeHead(200, { 'Content-Type': 'audio/flac', 'Accept-Ranges': 'none' });
       // Exercise both a clean end and a destroyed socket, as on relay exit.
@@ -171,10 +209,11 @@ test('a phone recovers settings and native FLAC, honors Stop, and accepts a gest
   });
   await page.addInitScript(() => {
     window.attempts = [];
+    window.disconnects = [];
     window.Audio = class extends Audio {
       play() {
         window.attempts.push(this);
-        this.staleDisconnect = this.onended;
+        window.disconnects.push(this.onended);
         if (window.blockNextPlay) {
           window.blockNextPlay = false;
           return Promise.reject(new DOMException('Synthetic OS gesture requirement', 'NotAllowedError'));
@@ -210,17 +249,17 @@ test('a phone recovers settings and native FLAC, honors Stop, and accepts a gest
   assert.equal(streams.size, 2, 'only the original stream and its replacement started');
   const secondId = [...streams.keys()][1];
   for (let i = 0; i < 25 && !timeReads.has(secondId); i++) await delay(100);
-  assert.ok(timeReads.has(secondId), 'replacement samples its own relay anchor');
+  assert.equal(timeReads.get(secondId), '2', 'replacement samples its own relay anchor');
   await page.waitForFunction(epoch => Math.abs(Date.now() - epoch - 1000 * window.attempts[1].currentTime) < 200,
     streams.get(secondId));
   const restored = await page.evaluate(() => {
     const [first, second] = window.attempts;
-    first.staleDisconnect();
-    return { retired: first.paused && !first.hasAttribute('src'), volume: second.volume,
+    window.disconnects[0]();
+    return { reused: first === second, volume: second.volume,
       dialog: document.querySelector('dialog').open, state: navigator.mediaSession.playbackState,
-      sources: window.attempts.filter(audio => audio.hasAttribute('src')).length };
+      sources: [...new Set(window.attempts)].filter(audio => audio.hasAttribute('src')).length };
   });
-  assert.deepEqual(restored, { retired: true, volume: .3, dialog: true, state: 'playing', sources: 1 });
+  assert.deepEqual(restored, { reused: true, volume: .3, dialog: true, state: 'playing', sources: 1 });
   await page.getByRole('button', { name: 'Cancel' }).click();
   await page.waitForFunction(() => window.attempts[1].volume === .7);
   await main.locator('[data-mute]').click();
@@ -248,11 +287,68 @@ test('a phone recovers settings and native FLAC, honors Stop, and accepts a gest
   await page.evaluate(() => window.mediaActions.play());
   await playing(5);
   assert.equal(streams.size, 4, 'each successful transport gets its own timing anchor');
+  assert.deepEqual([...streamAttempts.values()], ['1', '2', '4', '1'], 'OS rejection consumes an attempt, Stop resets the counter');
+  assert.equal(await page.evaluate(() => new Set(window.attempts.slice(0, 4)).size), 1);
+  assert.equal(await page.evaluate(() => window.attempts[4] !== window.attempts[0]), true);
   assert.equal(new Set(listenerIds.slice(0, -1)).size, 1, 'automatic and manual retries reuse the listening session');
   assert.notEqual(listenerIds.at(-1), listenerIds[0], 'Play after Stop starts a new tune-in');
   await page.evaluate(() => window.mediaActions.pause());
   assert.equal(await play.getAttribute('aria-label'), 'Play');
   assert.equal(await page.evaluate(() => window.attempts.filter(audio => !audio.paused).length), 0);
+});
+
+test('a native retry after 503 keeps its unlocked element and stereo balance despite a late rejection', options, async t => {
+  const programme = flac(30);
+  const { page, origin } = await openStation(t, (path, response, request) => {
+    if (!path.endsWith('.flac')) return false;
+    if (new URL(request.url, 'http://localhost').searchParams.get('attempt') === '1') {
+      response.writeHead(503).end();
+    } else {
+      response.writeHead(200, { 'Content-Type': 'audio/flac', 'Accept-Ranges': 'none' });
+      response.write(programme);
+    }
+    return true;
+  });
+  await page.addInitScript(() => {
+    document.cookie = 'l8nite-balance=1; path=/';
+    localStorage.setItem('l8nite-tx-balance', '0.25');
+    const create = AudioContext.prototype.createMediaElementSource;
+    window.sources = [];
+    AudioContext.prototype.createMediaElementSource = function(element) {
+      window.sources.push(element);
+      window.context = this;
+      return create.call(this, element);
+    };
+    window.Audio = class extends Audio {
+      play() {
+        if (!window.unlocked) {
+          window.unlocked = this;
+          // Let the media error start recovery while the first play promise remains pending.
+          super.play().catch(() => {});
+          return new Promise((_, reject) => {
+            window.rejectFirst = () => reject(new DOMException('Old request', 'AbortError'));
+          });
+        }
+        if (this !== window.unlocked) return Promise.reject(new DOMException('Tap required', 'NotAllowedError'));
+        return super.play();
+      }
+    };
+  });
+  await page.goto(origin);
+  const play = page.locator('#listen [data-play]');
+  await play.click();
+  await page.waitForFunction(() => window.unlocked?.currentTime > 0.1 && window.sources.length > 0);
+  const position = await page.evaluate(() => {
+    window.rejectFirst();
+    return window.unlocked.currentTime;
+  });
+  await page.waitForFunction(pos => window.unlocked.currentTime > pos + 0.3, position);
+  assert.equal(await play.getAttribute('data-state'), 'playing');
+  assert.equal(await page.evaluate(() => window.sources.length), 1);
+  assert.equal(await page.locator('.balance-reading output').innerText(), '25% right');
+  await play.click();
+  await page.getByRole('button', { name: 'Stop listening', exact: true }).click();
+  await page.waitForFunction(() => window.context.state === 'closed' && !window.unlocked.hasAttribute('src'));
 });
 
 
@@ -311,11 +407,22 @@ test('the mobile player replaces its occupied relay slot and counts one tune-in 
   const [first, second] = transports;
   assert.equal(first.pathname, second.pathname);
   assert.notEqual(first.search, second.search);
+  assert.equal(first.searchParams.get('align'), '150');
+  assert.equal(second.searchParams.get('align'), '150');
   async function anchor(url) {
-    return (await (await fetch(upstream + url.pathname.replace('.flac', '.json') + url.search)).json()).mediaEpoch;
+    return (await fetch(upstream + url.pathname.replace('.flac', '.json') + url.search)).json();
   }
-  assert.equal(await anchor(first), null);
-  assert.ok(Number.isFinite(await anchor(second)));
+  const stale = await anchor(first);
+  assert.equal(stale.mediaEpoch, null);
+  assert.equal(stale.startAheadMs, undefined);
+  const active = await anchor(second);
+  assert.ok(Number.isFinite(active.mediaEpoch));
+  assert.ok(Math.abs(active.startAheadMs - 150) < 100, 'response starts shortly before the selected block is due');
+  assert.ok(Number.isInteger((active.mediaEpoch - active.epoch) / 1000));
+  const invalid = new URL(second);
+  invalid.searchParams.set('align', '901');
+  assert.equal((await fetch(upstream + invalid.pathname + invalid.search)).status, 400);
+  assert.equal((await anchor(second)).mediaEpoch, active.mediaEpoch);
   sampleTime += 6000;
   const after = (await stats.get()).audience;
   assert.deepEqual([after.current, after.totalSessions, after.peak], [1, 1, 1]);
@@ -349,5 +456,287 @@ test('listener controls have distinct names and both views use the published sch
   assert.match(await caption.innerText(), /Friday,? 11 December 2026 · UTC/);
   assert.match(await page.locator('.schedule-row[data-active]').innerText(), /Early set/);
   await page.getByRole('link', { name: 'About', exact: true }).click();
-  assert.equal((await page.locator('[data-about-zone]').innerText()).trim(), 'Programme times are shown in UTC.');
+  assert.equal(await page.locator('.about-copy > p').first().innerText(), 'L8Nite TX is an independent internet radio station broadcasting electronic music in lossless stereo.');
+});
+
+test('local phone diagnostics report only category, retry, and elapsed time, and expire', options, async t => {
+  const programme = flac(10);
+  const { page, origin } = await openStation(t, (path, response) => {
+    if (!path.endsWith('.flac')) return false;
+    response.writeHead(200, { 'Content-Type': 'audio/flac' });
+    response.write(programme);
+    return true;
+  });
+  const panel = page.locator('[data-playback-diagnostics]');
+  await page.goto(origin);
+  assert.equal(await panel.count(), 0);
+  await page.addInitScript(() => {
+    const errors = ['NetworkError', 'EncodingError', 'NotSupportedError', 'NotAllowedError'];
+    window.Audio = class extends Audio {
+      play() {
+        if (errors.length) return Promise.reject(new DOMException('private ' + this.src, errors.shift()));
+        return super.play();
+      }
+    };
+  });
+  await page.clock.install();
+  await page.goto(origin + '/?x=private#audio-check');
+  await page.locator('#listen [data-play]').click();
+  for (const backoff of [1000, 2000, 4000]) await page.clock.fastForward(backoff);
+  const text = await panel.innerText();
+  for (const event of ['policy', 'network', 'decoder', 'source']) assert.ok(text.includes(event), text);
+  assert.doesNotMatch(text, /http|private|connection|flac/i);
+  await page.locator('#listen [data-retry=""]').click();
+  await page.waitForFunction(() => document.querySelector('[data-playback-diagnostics]').textContent.includes('first progress'));
+  assert.match(await panel.innerText(), /\d+ ms · first progress · retries 4/);
+  await page.clock.fastForward(600000);
+  assert.equal(await panel.count(), 0);
+});
+
+function appleFeed(allowContinuous = false) {
+  const block = flac(1);
+  const epoch = Date.now() - 1000;
+  const generation = 'a'.repeat(24);
+  const calls = { continuous: 0, monitor: 0, blocks: 0, releases: 0 };
+  function handle(path, response, request) {
+    if (path.startsWith('/transmit/monitor')) calls.monitor++;
+    if (path === '/radio-sync') {
+      if (request.method === 'HEAD') {
+        if (request.headers['x-l8nite-end-session']) calls.releases++;
+        response.writeHead(204).end();
+      } else {
+        const serverMs = Date.now();
+        response.end(JSON.stringify({ epoch, generation, serverMs, first: 0,
+          last: Math.floor((serverMs - epoch) / 1000) + 9,
+          tracks: [{ startSample: 0, title: 'Studio mix', artist: 'L8Nite TX', duration: 600 }] }));
+      }
+    } else if (path.startsWith('/radio-sync/' + generation + '/')) {
+      if (path.endsWith('.spectrum')) response.end(Buffer.alloc(30 * 72, 28));
+      else {
+        calls.blocks++;
+        response.writeHead(200, { 'Content-Type': 'audio/flac' }).end(block);
+      }
+    } else if (path.startsWith('/radio-sync/mobile-') && path.endsWith('.flac')) {
+      calls.continuous++;
+      if (!allowContinuous) response.writeHead(503).end();
+      else response.writeHead(200, { 'Content-Type': 'audio/flac' }).write(flac(30));
+    } else if (path.startsWith('/radio-sync/mobile-')) {
+      response.end(JSON.stringify({ serverMs: Date.now(), mediaEpoch: epoch }));
+    } else return false;
+    return true;
+  }
+  return { handle, calls };
+}
+
+test('iPhone plays public FLAC blocks through one media stream even if continuous FLAC fails', options, async t => {
+  const { handle, calls } = appleFeed();
+  const { page, origin } = await openStation(t, handle, 'iPhone 13');
+  await page.context().addCookies([{ name: 'l8nite-balance', value: '1', url: origin }]);
+  await page.addInitScript(() => {
+    window.outputs = [];
+    const play = HTMLMediaElement.prototype.play;
+    HTMLMediaElement.prototype.play = function () {
+      if (this.srcObject) window.outputs.push({ audio: this, stream: this.srcObject, tap: navigator.userActivation.isActive });
+      return play.call(this);
+    };
+    window.directOutputs = 0;
+    const connect = AudioNode.prototype.connect;
+    AudioNode.prototype.connect = function (destination, ...args) {
+      if (destination === this.context.destination) window.directOutputs++;
+      return connect.call(this, destination, ...args);
+    };
+  });
+  await page.goto(origin + '/#audio-check');
+  const main = page.locator('#listen');
+  const play = main.locator('[data-play]');
+  await play.tap();
+  await page.waitForFunction(() => window.outputs.length || document.querySelector('[data-message]').textContent.includes('Reconnecting'));
+  assert.equal(calls.continuous, 0, 'does not join the failing open-ended FLAC stream');
+  await main.locator('[data-play][data-state=playing]').waitFor({ timeout: 8000 });
+  await main.getByText('Studio mix', { exact: true }).waitFor();
+  await main.locator('[data-spectrum-status]').getByText('Live', { exact: true }).waitFor();
+  assert.ok(calls.blocks > 0);
+  assert.equal(calls.monitor, 0);
+  assert.deepEqual(await page.evaluate(async () => {
+    const { audio, stream, tap } = window.outputs[0];
+    // Meter the stream sent to the media element, with no second speaker output.
+    const meter = window.meter = new AudioContext();
+    await meter.resume();
+    const source = meter.createMediaStreamSource(stream);
+    const split = meter.createChannelSplitter(2);
+    source.connect(split);
+    const analysers = [0, 1].map(channel => {
+      const analyser = meter.createAnalyser();
+      split.connect(analyser, channel);
+      return analyser;
+    });
+    window.levels = () => analysers.map(analyser => {
+      const data = new Float32Array(analyser.fftSize);
+      analyser.getFloatTimeDomainData(data);
+      return Math.max(...data);
+    });
+    return [window.outputs.length, window.directOutputs, !audio.paused, stream.active, tap];
+  }), [1, 0, true, true, true]);
+  await page.waitForFunction(() => window.levels().every(v => v > 0.04));
+  await main.locator('[data-mute]').tap();
+  await page.waitForFunction(() => window.levels().every(v => v < 0.001));
+  await main.locator('[data-mute]').tap();
+  await main.locator('#speaker-balance').press('End');
+  await page.waitForFunction(() => window.levels()[0] < 0.001 && window.levels()[1] > 0.04);
+  await play.tap();
+  await page.waitForFunction(() => window.levels()[1] > 0.01 && window.levels()[1] < 0.03);
+  await page.getByRole('button', { name: 'Cancel' }).tap();
+  await page.waitForFunction(() => window.levels()[1] > 0.04);
+  await play.tap();
+  await page.getByRole('button', { name: 'Stop listening' }).tap();
+  await page.waitForFunction(() => !window.outputs[0].stream.active && !window.outputs[0].audio.srcObject);
+  await page.evaluate(() => window.meter.close());
+  assert.equal(await play.getAttribute('data-state'), 'idle');
+  await play.tap();
+  await page.waitForFunction(() => window.outputs.length === 2 && window.outputs[1].audio.currentTime > 0);
+  assert.equal(await page.evaluate(() => window.outputs.filter(item => item.stream.active).length), 1);
+  assert.equal(calls.releases, 1);
+});
+
+for (const device of ['iPhone 13', 'Desktop Safari']) {
+  test(device + ' recovers from a broken system FLAC decoder on the public feed', options, async t => {
+    const { handle, calls } = appleFeed();
+    const { page, origin } = await openStation(t, handle, device);
+    await page.addInitScript(stall => {
+      window.failedDecodes = 0;
+      AudioContext.prototype.decodeAudioData = () => {
+        window.failedDecodes++;
+        if (stall) return new Promise(() => {});
+        return Promise.reject(new DOMException('Unsupported block', 'EncodingError'));
+      };
+      const start = AudioBufferSourceNode.prototype.start;
+      AudioBufferSourceNode.prototype.start = function (...args) {
+        if (this.buffer?.numberOfChannels === 2 && [0, 1].every(i =>
+          this.buffer.getChannelData(i).some(sample => sample > 0.04))) window.stereoSignal = true;
+        return start.apply(this, args);
+      };
+    }, device === 'Desktop Safari');
+    await page.goto(origin + '/#audio-check');
+    const main = page.locator('#listen');
+    await main.locator('[data-play]').click();
+    await main.locator('[data-play][data-state=playing]').waitFor({ timeout: 8500 });
+    await page.waitForFunction(() => window.stereoSignal, null, { timeout: 2500 });
+    assert.match(await main.locator('[data-playback-diagnostics]').innerText(), /relay decoder/i);
+    assert.ok(await page.evaluate(() => window.failedDecodes <= 10));
+    assert.equal(calls.continuous, 0);
+    assert.equal(calls.monitor, 0);
+    assert.ok(calls.blocks < 25, 'failed decoding does not cause a download loop');
+  });
+}
+
+test('slow iPhone audio downloads can complete past the old 1.8 second deadline', options, async t => {
+  const { handle, calls } = appleFeed();
+  const { page, origin } = await openStation(t, (path, response, request) => {
+    if (!path.endsWith('.flac')) return handle(path, response, request);
+    setTimeout(() => !response.destroyed && handle(path, response, request), 2200);
+    return true;
+  }, 'iPhone 13');
+  await page.goto(origin);
+  await page.locator('#listen [data-play]').tap();
+  await page.locator('#listen [data-play][data-state=playing]').waitFor({ timeout: 8500 });
+  assert.ok(calls.blocks > 0);
+  assert.equal(calls.continuous, 0);
+});
+
+test('touch iPad uses the already activated speaker output if the media stream is rejected', options, async t => {
+  const { handle, calls } = appleFeed(true);
+  const { page, origin } = await openStation(t, handle, 'Desktop Chrome');
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, 'platform', { value: 'MacIntel' });
+    Object.defineProperty(navigator, 'maxTouchPoints', { value: 5 });
+    const play = HTMLMediaElement.prototype.play;
+    HTMLMediaElement.prototype.play = function () {
+      if (!this.srcObject) return play.call(this);
+      window.failedOutput = this.srcObject;
+      return Promise.reject(new DOMException('Synthetic output failure', 'NotSupportedError'));
+    };
+  });
+  await page.goto(origin);
+  const main = page.locator('#listen');
+  await main.locator('[data-play]').click();
+  await main.locator('[data-play][data-state=playing]').waitFor({ timeout: 5000 });
+  assert.equal(await page.evaluate(() => window.failedOutput.active), false);
+  assert.equal(calls.continuous, 0);
+  assert.ok(calls.blocks > 0);
+  assert.equal(calls.monitor, 0);
+});
+
+test('iPhone switches a stalled media output to a single direct speaker route', options, async t => {
+  const { handle, calls } = appleFeed();
+  const { page, origin } = await openStation(t, handle, 'iPhone 13');
+  await page.addInitScript(() => {
+    const connect = AudioNode.prototype.connect;
+    window.directOutputs = 0;
+    AudioNode.prototype.connect = function (target, ...args) {
+      if (target === this.context.destination) window.directOutputs++;
+      return connect.call(this, target, ...args);
+    };
+    HTMLMediaElement.prototype.play = function () {
+      window.firstSink = this.srcObject;
+      return new Promise(resolve => { window.latePlay = resolve; });
+    };
+  });
+  await page.goto(origin + '/#audio-check');
+  const main = page.locator('#listen');
+  await main.locator('[data-play]').tap();
+  await main.locator('[data-play][data-state=playing]').waitFor({ timeout: 7500 });
+  assert.match(await main.locator('[data-playback-diagnostics]').innerText(), /direct speaker output/);
+  await page.evaluate(() => window.latePlay());
+  assert.deepEqual(await page.evaluate(() => [window.firstSink.active, window.directOutputs]), [false, 1]);
+  assert.equal(calls.continuous, 0);
+  await main.locator('[data-play]').tap();
+  await page.getByRole('button', { name: 'Stop listening' }).tap();
+  await main.locator('[data-play][data-state=idle]').waitFor();
+});
+
+test('a failed station clock gives a specific error and keeps the manual iPhone alternate', options, async t => {
+  const { handle, calls } = appleFeed(true);
+  const { page, origin } = await openStation(t, (path, response, request) => {
+    if (path !== '/radio-sync' || request.method !== 'GET') return handle(path, response, request);
+    response.writeHead(503).end();
+    return true;
+  }, 'iPhone 13');
+  await page.goto(origin + '/#audio-check');
+  const main = page.locator('#listen');
+  await main.locator('[data-play]').tap();
+  const retry = main.getByRole('button', { name: 'Retry live audio' });
+  await retry.waitFor({ timeout: 27000 });
+  assert.match(await main.locator('[data-message]').innerText(), /station clock/);
+  assert.equal(calls.continuous, 0);
+  await retry.tap();
+  await main.locator('[data-play][data-state=playing]').waitFor({ timeout: 6000 });
+  assert.equal(calls.continuous, 1);
+  assert.equal(calls.monitor, 0);
+});
+
+test('an iPhone Stop cancels a pending output and its late rejection cannot affect the next tap', options, async t => {
+  const { handle, calls } = appleFeed();
+  const { page, origin } = await openStation(t, handle, 'iPhone 13');
+  await page.addInitScript(() => {
+    const play = HTMLMediaElement.prototype.play;
+    HTMLMediaElement.prototype.play = function () {
+      if (!this.srcObject || window.oldStream) return play.call(this);
+      window.oldStream = this.srcObject;
+      return new Promise((_, reject) => { window.failOldPlay = reject; });
+    };
+  });
+  await page.goto(origin);
+  const main = page.locator('#listen');
+  const play = main.locator('[data-play]');
+  await play.tap();
+  await page.waitForFunction(() => window.oldStream?.active);
+  await play.tap();
+  await page.getByRole('button', { name: 'Stop listening' }).tap();
+  assert.equal(await page.evaluate(() => window.oldStream.active), false);
+  await play.tap();
+  await main.locator('[data-play][data-state=playing]').waitFor({ timeout: 8000 });
+  await page.evaluate(() => window.failOldPlay(new Error('stale start')));
+  assert.equal(await play.getAttribute('data-state'), 'playing');
+  assert.equal(await main.locator('[data-retry=""]').isVisible(), false);
+  assert.equal(calls.continuous, 0);
 });

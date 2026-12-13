@@ -1,4 +1,5 @@
-import { transmitEndpoint, checkSession } from './transmit-api.js';
+import { transmitEndpoint, checkSession } from './transmit-api.js?v=studio-guard';
+import { waitForInput, watchInput } from './input-health.js';
 
 const panel = document.querySelector('.mic-panel');
 const enable = panel.querySelector('[data-mic-enable]');
@@ -32,6 +33,7 @@ const supported = Boolean(devices?.getUserMedia && window.AudioWorkletNode && wi
 const endpoint = transmitEndpoint('microphone');
 let available = false;
 let opening = false;
+let pendingInput;
 let generation = 0;
 let input;
 let hold;
@@ -39,10 +41,11 @@ let hold;
 function render() {
   enable.disabled = !available || !supported || opening || Boolean(hold);
   enable.textContent = input ? 'Disable microphone' : 'Enable microphone';
-  talk.disabled = !input || opening || !available;
+  talk.disabled = !input || opening || !available || (input.muted && !hold);
   talk.setAttribute('aria-pressed', String(Boolean(hold && !hold.ending)));
-  panel.toggleAttribute('data-talking', Boolean(hold?.ready && !hold.ending));
-  state.textContent = hold && !hold.ending ? (hold.ready ? 'Talking' : 'Connecting…') : opening ? 'Opening…' : input ? 'Ready' : 'Off';
+  panel.toggleAttribute('data-talking', Boolean(hold?.ready && !hold.ending && !input?.muted));
+  state.textContent = input?.muted ? 'Muted' : hold && !hold.ending ? (hold.ready ? 'Talking' : 'Connecting…') :
+    opening ? 'Opening…' : input ? 'Ready' : 'Off';
   inputs.hidden = !input;
   device.disabled = Boolean(hold) || opening;
 }
@@ -67,6 +70,7 @@ function release(message = '') {
 // Stop capture immediately, then deliver the final fraction of a word already captured.
 function finish() {
   if (!hold || hold.ending) return;
+  if (input.muted) return release('Microphone muted.');
   hold.ending = true;
   input.track.enabled = false;
   input.node.port.postMessage({ id: hold.id, finish: true });
@@ -86,8 +90,11 @@ function watchConnection(active) {
 
 function disable(message = '') {
   generation++;
+  pendingInput?.abort();
+  pendingInput = undefined;
   release();
   if (input) {
+    input.unwatch?.();
     input.stream.getTracks().forEach(track => track.stop());
     void input.context.close().catch(() => {});
   }
@@ -127,6 +134,7 @@ async function openInput(deviceId = '') {
   disable();
   const ticket = generation;
   opening = true;
+  pendingInput = new AbortController();
   render();
   let stream, context;
   try {
@@ -140,6 +148,10 @@ async function openInput(deviceId = '') {
     } });
     if (ticket !== generation) return;
     const track = stream.getAudioTracks()[0];
+    if (track?.muted) feedback.textContent = 'Waiting for the microphone to unmute…';
+    await waitForInput(track, pendingInput.signal);
+    if (ticket !== generation) return;
+    feedback.textContent = '';
     track.enabled = false;
     const source = context.createMediaStreamSource(stream);
     const node = new AudioWorkletNode(context, 'talk-capture', { channelCount: 1, channelCountMode: 'explicit' });
@@ -148,23 +160,36 @@ async function openInput(deviceId = '') {
     source.connect(gain).connect(node).connect(context.destination);
     input = { track, stream, context, node, source, gain, deviceId };
     node.port.onmessage = ({ data }) => {
-      if (!hold || data.id !== hold.id) return;
+      if (!hold || data.id !== hold.id || input?.muted) return;
       if (!hold.ending) level.value = data.peak;
       if (data.final) hold.final = true;
       if (hold.queue.length >= 3) return release('Microphone connection fell behind. Hold again to retry.');
       if (data.pcm.byteLength) hold.queue.push(data.pcm);
       void sendFrames(hold);
     };
-    track.addEventListener('ended', () => { if (input?.track === track) disable('Microphone disconnected.'); });
+    input.unwatch = watchInput(track, muted => {
+      if (input?.track !== track) return;
+      input.muted = muted;
+      if (hold && !hold.ending) {
+        hold.queue.length = 0;
+        node.port.postMessage(muted ? null : hold.id);
+      }
+      level.value = 0;
+      feedback.textContent = muted ? 'Device muted. Waiting briefly for it to recover…' : '';
+      render();
+    }, reason => {
+      if (input?.track === track) disable('Microphone ' + reason + '. Enable it to retry.');
+    });
     node.onprocessorerror = () => { if (input?.node === node) disable('Microphone capture stopped. Enable it to retry.'); };
     void loadDevices(input).catch(() => {});
   } catch (error) {
     if (ticket === generation) feedback.textContent = error.name === 'NotAllowedError' ?
-      'Allow microphone access in your browser to use push-to-talk.' : 'Could not open the microphone. Check your input device.';
+      'Allow microphone access in your browser to use push-to-talk.' : stream?.getAudioTracks()[0]?.muted ?
+        'Microphone muted. Check the device and try again.' : 'Could not open the microphone. Check your input device.';
   } finally {
     if (!input || input.stream !== stream) stream?.getTracks().forEach(track => track.stop());
     if (context && context !== input?.context) void context.close().catch(() => {});
-    if (ticket === generation) { opening = false; render(); }
+    if (ticket === generation) { opening = false; pendingInput = undefined; render(); }
   }
 }
 
@@ -195,7 +220,7 @@ async function sendFrames(active) {
 }
 
 async function press(trigger) {
-  if (hold || talk.disabled) return;
+  if (hold || talk.disabled || input.track.muted || input.track.readyState === 'ended') return;
   const active = { id: crypto.randomUUID(), abort: new AbortController(), trigger, sequence: 0,
     monitorMuted: monitor.muted, ready: false, sending: false, queue: [] };
   hold = active;
@@ -240,5 +265,6 @@ talk.addEventListener('keyup', event => { if (hold?.trigger === event.code) { ev
 talk.addEventListener('blur', () => release());
 window.addEventListener('blur', () => release());
 window.addEventListener('pagehide', () => disable());
+window.addEventListener('l8nite:session-expired', () => { available = false; disable(); });
 window.addEventListener('hashchange', () => { if (location.hash && location.hash !== '#transmit') disable(); });
 document.addEventListener('visibilitychange', () => { if (document.hidden) disable(); });

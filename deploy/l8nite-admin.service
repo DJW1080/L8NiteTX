@@ -13,6 +13,7 @@ RuntimeDirectory=l8nite-admin
 RuntimeDirectoryMode=0711
 ExecStartPre=+/usr/bin/install -d -m 2750 -o l8nite-admin -g www-data /run/l8nite-admin/proxy
 ExecStartPre=/usr/bin/rm -f /run/l8nite-admin/proxy/http.sock
+LoadCredential=studio:/etc/l8nite-tx/studio
 LoadCredential=microphone:/etc/l8nite-tx/microphone
 Environment=L8NITE_ADMIN_CREDENTIALS=/var/lib/l8nite-tx/admin/admin-login.json
 ExecStart=/usr/bin/node /usr/local/lib/l8nite-tx/admin/server.mjs

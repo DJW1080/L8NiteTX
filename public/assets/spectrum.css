@@ -17,23 +17,21 @@
 }
 .spectrum-scale { display: flex; justify-content: space-between; margin: 4px 0 0 calc(5ch + 6px); font: 10px var(--mono); }
 .spectrum-range { color: var(--muted); font: 10px var(--mono); }
+.spectrum-channel [data-spectrum-bars] { fill: url(#spectrum-levels) var(--bar-colour); }
 .spectrum-led-base { stroke: var(--bar-colour); }
-.spectrum-led-yellow { stroke: #fff640; }
-.spectrum-led-red { stroke: #ff7770; }
+.spectrum-led-yellow { stroke: var(--bar-high); }
+.spectrum-led-red { stroke: var(--bar-peak); }
 .spectrum-unlit { opacity: .13; }
 :root[data-theme="light"] .spectrum-display,
 :root[data-theme="light"] .spectrum-channel svg {
   background-color: #fff;
   --line: #d8e2ea;
 }
-/* A fine edge separates bright peak LEDs from the white plotting surface. */
-:root[data-theme="light"] :is(.spectrum-led-yellow, .spectrum-led-red) {
-  filter: drop-shadow(0 1px 0 #744c39);
-}
 @media (max-width: 620px) {
   .spectrum-channel svg { height: 49px; }
 }
 @media (forced-colors: active) {
+  :root[data-theme] { --bar-peak-name: Peak; }
   .spectrum-channel [data-spectrum-bars] { fill: url(#spectrum-levels); forced-color-adjust: none; }
   .spectrum-channel #spectrum-levels path { stroke: CanvasText; filter: none; }
   .spectrum-unlit { display: none; }

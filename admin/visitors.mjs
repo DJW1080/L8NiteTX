@@ -44,6 +44,7 @@ export function createVisitors(directory, now = Date.now, { capacity = 100_000, 
         if (!scheduled) { scheduled = true; setTimeout(flush, 40); }
       });
     },
+    expireAdmissions() { return query('expire', String(now())); },
     async list(page) {
       if (!Number.isSafeInteger(page) || page < 0) throw new OperationError(400, 'Invalid visitor page.');
       return JSON.parse(await query('list', String(page)));

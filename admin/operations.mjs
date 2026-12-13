@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { createRecordings, libraryFileId } from './playlist-recordings.mjs';
+import { createRecordings, libraryFileId, syncDirectory } from './playlist-recordings.mjs';
 import { link, lstat, mkdtemp, open, readdir, rmdir, unlink } from 'node:fs/promises';
 import { createConnection } from 'node:net';
 import { dirname, extname, join } from 'node:path';
@@ -8,11 +8,11 @@ import { promisify } from 'node:util';
 import { OperationError } from './operation-error.mjs';
 import { uploadIdleMs } from './http-server.mjs';
 import { createPlaylists } from './playlists.mjs';
-import { createSkipReceipts } from './skip-receipts.mjs';
+import { createCommandReceipts } from './skip-receipts.mjs';
 import { createCommitQueue } from './operation-queue.mjs';
 import { createArtwork } from './artwork.mjs';
 import { createHistoryArtwork } from './history-artwork.mjs';
-import { audioFileFingerprint } from './audio-tags.mjs';
+import { audioDemuxer, audioFileFingerprint, checkSamples, countSamples } from './audio-tags.mjs';
 import { createLibraryMetadata } from './library-metadata.mjs';
 import { createLibraryLevels, levelLimits } from './library-levels.mjs';
 
@@ -25,10 +25,7 @@ const audioExtensions = /\.(?:mp3|flac|ogg|oga|opus|wav|aac|m4a)$/i;
 const uploadTypes = new Set(['audio/mpeg', 'audio/mp4', 'audio/x-m4a', 'audio/m4a', 'audio/flac', 'audio/x-flac', 'application/octet-stream']);
 const mp4Brand = /^(?:M4[ABP] |isom|iso[2-9]|mp4[12]|avc1|mp4a|MSNV|dash|cmf[cs])$/;
 const storageUnavailable = new Set(['EACCES', 'ENOENT', 'ENOTDIR', 'EPERM', 'EROFS', 'EXDEV']);
-const actions = new Map([
-  ['start', { command: 'tx.start', message: 'Transmission enabled.' }],
-  ['stop', { command: 'tx.stop', message: 'Transmission stopped.' }],
-]);
+const commands = new Map([['start', 'tx.start'], ['stop', 'tx.stop'], ['skip', 'tx.skip'], ['level', 'tx.level']]);
 
 function mediaType(request) {
   return request.headers['content-type']?.split(';')[0].trim().toLowerCase();
@@ -133,7 +130,7 @@ async function validateAudio(path) {
   try {
     const { stdout } = await run(process.env.L8NITE_FFPROBE || 'ffprobe', [
       '-v', 'error', '-protocol_whitelist', 'file', ...input,
-      '-show_entries', 'stream=codec_type,codec_name:stream_disposition=attached_pic:format=duration,format_name:format_tags=major_brand,compatible_brands',
+      '-show_entries', 'stream=codec_type,codec_name,duration_ts:stream_disposition=attached_pic:format=duration,format_name:format_tags=major_brand,compatible_brands',
       '-of', 'json', path,
     ], { timeout: 10000, maxBuffer: 65536, windowsHide: true });
     data = JSON.parse(stdout);
@@ -152,6 +149,23 @@ async function validateAudio(path) {
   if (!valid) {
     throw invalid;
   }
+
+  // A header can claim a duration even when the file has no samples. Decode
+  // outside the commit queue. Count samples without keeping a decoded copy.
+  try {
+    const { stdout } = await run(process.env.L8NITE_FFMPEG || 'ffmpeg', [
+      '-nostdin', '-v', 'error', '-nostats', '-xerror', '-abort_on', 'empty_output',
+      '-threads', '1', '-filter_threads', '1', '-err_detect', 'crccheck+explode',
+      '-protocol_whitelist', 'file', ...input, '-i', path, '-map', '0:a:0',
+      ...countSamples,
+    ], { timeout: 90_000, maxBuffer: 65536, windowsHide: true });
+    checkSamples(stdout, format === 'flac' ? audioStreams[0].duration_ts : undefined);
+  } catch (error) {
+    if (error.killed || error.code === 'ENOENT' || error.code === 'EACCES') {
+      throw new OperationError(503, 'The server could not complete audio validation. Please retry.');
+    }
+    throw invalid;
+  }
 }
 
 async function publishTrack(path, libraryPath, name) {
@@ -167,6 +181,46 @@ async function publishTrack(path, libraryPath, name) {
     }
   }
   throw new OperationError(409, 'Too many tracks have that name. Rename the file and try again.');
+}
+
+// Older music may predate full upload validation. A surviving name alone
+// does not prove that the transmitter can start the recording.
+async function canStartRecording(path) {
+  const format = audioDemuxer(path);
+  if (!format) return false;
+  const input = format === 'mov' ? ['-enable_drefs', '0'] : [];
+  try {
+    await run(process.env.L8NITE_FFMPEG || 'ffmpeg', [
+      '-nostdin', '-v', 'error', '-nostats', '-xerror', '-abort_on', 'empty_output',
+      '-threads', '1', '-filter_threads', '1', '-protocol_whitelist', 'file', '-f', format,
+      ...input, '-i', path, '-map', '0:a:0', '-frames:a', '1', '-f', 'null', '-',
+    ], { timeout: 3000, maxBuffer: 65536, windowsHide: true });
+    return true;
+  } catch (error) {
+    if (error.killed || error.code === 'ENOENT' || error.code === 'EACCES') {
+      throw new OperationError(503, 'Could not check the remaining recordings. Retry deletion shortly.');
+    }
+    return false;
+  }
+}
+
+// Each upload owns a single file in a private mkdtemp folder. Only remove
+// these known files. Never recurse into unexpected content or follow links.
+async function cleanUpload(folder, stagingPath) {
+  try {
+    await checkDirectory(folder);
+    const entries = await readdir(folder, { withFileTypes: true });
+    let keepFolder = false;
+    for (const entry of entries) {
+      if (entry.isFile() && /^audio\.(mp3|flac|m4a)$/.test(entry.name)) await unlink(join(folder, entry.name));
+      else keepFolder = true;
+    }
+    await syncDirectory(folder);
+    if (!keepFolder) await rmdir(folder);
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+  }
+  await syncDirectory(stagingPath);
 }
 
 function sendCommand(path, command, limit = 4096, deadline = Infinity) {
@@ -208,6 +262,7 @@ export function createOperations({
   artworkDirectory,
   levelsFile = join(dirname(libraryPath), 'admin', 'library-levels.json'),
   probe = validateAudio,
+  allowOfflineLibrary = false,
 } = {}) {
   let uploads = 0;
   const enqueue = createCommitQueue();
@@ -217,13 +272,47 @@ export function createOperations({
   let retryRotation;
   const command = (value) => sendCommand(controlSocket, value);
   const recordings = createRecordings(playlistsPath, libraryPath, stagingPath);
-  const recoverDeletions = () => recordings.recoverDeletions(playlists.active);
+  let uploadsInspected = false;
+  const cleanupPending = new Set();
+  let retryCleanup;
+  async function finishUpload(folder) {
+    try {
+      await syncDirectory(libraryPath);
+      await cleanUpload(folder, stagingPath);
+      cleanupPending.delete(folder);
+    } catch (error) {
+      console.warn('Upload cleanup pending:', error.code ?? error.message);
+      cleanupPending.add(folder);
+      if (!retryCleanup) retryCleanup = setTimeout(() => {
+        retryCleanup = undefined;
+        void enqueue(recoverDeletions).catch(error => console.warn('Storage cleanup pending:', error.message));
+      }, 15_000).unref();
+    }
+  }
+  async function recoverDeletions() {
+    // Serialise this single startup scan with every writer, including the
+    // creation of the first upload. Later retries only touch closed uploads.
+    if (!uploadsInspected) {
+      const staging = await lstat(stagingPath).catch(error => { if (error.code !== 'ENOENT') throw error; });
+      if (staging) {
+        if (!staging.isDirectory()) throw new OperationError(503, 'Invalid upload storage.');
+        for (const entry of await readdir(stagingPath, { withFileTypes: true })) {
+          if (entry.isDirectory() && /^track-[A-Za-z0-9]{6}$/.test(entry.name)) cleanupPending.add(join(stagingPath, entry.name));
+        }
+      }
+    }
+    for (const folder of cleanupPending) await finishUpload(folder);
+    await recordings.recoverDeletions(playlists.active);
+    uploadsInspected = true;
+  }
   const commit = task => enqueue(async () => {
     await recoverDeletions();
     return task();
   });
-  const skips = createSkipReceipts(join(dirname(levelsFile), 'skip-receipts.json'), commit,
-    deadline => sendCommand(controlSocket, 'tx.skip', 4096, deadline));
+  // Use the existing ledger so a lost skip response remains queryable across upgrades.
+  const controls = createCommandReceipts(join(dirname(levelsFile), 'skip-receipts.json'), commit,
+    (deadline, { action, level }) => sendCommand(controlSocket,
+      commands.get(action) + (action === 'level' ? ' ' + level : ''), 4096, deadline));
   const artwork = createArtwork(libraryPath, { cacheDirectory: artworkDirectory, playoutRoot: recordings.root });
   const historyArtwork = createHistoryArtwork({ libraryPath, listTracks, artwork });
   const libraryMetadata = createLibraryMetadata(libraryPath, fileInfo);
@@ -287,15 +376,15 @@ export function createOperations({
     if (uploads >= 2) throw new OperationError(429, 'Two files are already uploading. Try again shortly.');
     uploads += 1;
     let folder;
-    let staged;
     let file;
     let added = false;
 
     try {
       await checkDirectory(libraryPath);
       await checkDirectory(stagingPath);
+      if (!uploadsInspected) await enqueue(recoverDeletions);
       folder = await mkdtemp(join(stagingPath, 'track-'));
-      staged = join(folder, `audio${extname(name).toLowerCase()}`);
+      const staged = join(folder, `audio${extname(name).toLowerCase()}`);
       file = await open(staged, 'wx', 0o640);
       const onStall = () => request.destroy();
       request.setTimeout?.(uploadIdleMs, onStall);
@@ -306,6 +395,7 @@ export function createOperations({
         request.removeListener('timeout', onStall);
         request.setTimeout?.(0);
       }
+      await file.sync();
       await file.close();
       file = null;
       if (size === 0) throw new OperationError(422, 'The upload is empty.');
@@ -316,6 +406,8 @@ export function createOperations({
         const candidate = await publishTrack(staged, libraryPath, name);
         added = true;
         libraryVersion += 1;
+        await finishUpload(folder);
+        folder = undefined;
         const rotationConfirmed = await syncRotation();
         return { track: trackInfo(candidate, info), rotationConfirmed,
           message: rotationConfirmed ? 'Track added to rotation.' : 'Track saved. Rotation refresh is pending.' };
@@ -325,18 +417,38 @@ export function createOperations({
     } finally {
       uploads -= 1;
       if (file) await file.close().catch(() => {});
-      if (staged) await unlink(staged).catch(() => {});
-      if (folder) await rmdir(folder).catch(() => {});
+      if (folder) await finishUpload(folder);
       if (added) refreshLevels();
     }
   }
 
-  async function remove(id) {
+  async function checkSelection(track, tracks) {
+    const [active, live] = await Promise.all([playlists.active(), playlists.liveSelection()]);
+    if (!live && allowOfflineLibrary && !active.id && !active.revision) return;
+    if (!live || live.id !== active.id || live.revision !== active.revision || live.repeat !== active.repeat) {
+      throw new OperationError(409, 'The transmitter selection is unconfirmed. Confirm the active playlist before deleting a recording.');
+    }
+    if (!active.id && (await status()).transmitter === 'disabled') return;
+    const paths = active.id ? active.tracks : tracks.map(t => join(libraryPath, t.name));
+    const deadline = Date.now() + 5000;
+    const safe = await recordings.protectsSelection(track, paths, path => {
+      if (Date.now() > deadline) throw new OperationError(503, 'Could not check the remaining recordings in time.');
+      return canStartRecording(path);
+    });
+    if (!safe) throw new OperationError(409, active.id
+      ? 'This is the last playable recording in the selected playlist. Switch to another playlist or the library before deleting it.'
+      : 'This is the last playable recording in the library. Add another recording or stop the transmitter before deleting it.');
+  }
+
+  async function remove(id, readSchedule) {
     try {
       return await commit(async () => {
+        if (cleanupPending.size) throw new OperationError(503, 'An upload still needs storage cleanup. Retry deletion shortly.');
         const { tracks } = await listTracks();
         const track = tracks.find((candidate) => candidate.id === id);
         if (!track) throw new OperationError(404, 'The track is no longer in the rotation.');
+        if (readSchedule) await playlists.ensureScheduledTracks((await readSchedule()).entries, id);
+        await checkSelection(track, tracks);
         try {
           await recordings.retire(track);
         } catch (error) {
@@ -356,31 +468,19 @@ export function createOperations({
     }
   }
 
-  async function control(request) {
+  async function control(request, onStop) {
     const input = await readOperationJson(request, 1024);
-    if (input?.action === 'skip') return skips.start(input.operationId);
-    if (input?.action === 'skip-status') return skips.status(input.operationId);
-    if (input?.action === 'level') {
+    const check = typeof input?.action === 'string' && input.action.endsWith('-status');
+    const action = check ? input.action.slice(0, -7) : input?.action;
+    if (!commands.has(action)) throw new OperationError(400, 'Choose a supported transmitter action.');
+    const requestData = { action };
+    if (action === 'level') {
       if (!Number.isInteger(input.level) || input.level < 0 || input.level > 100) {
         throw new OperationError(400, 'Choose an output level from 0 to 100 percent.');
       }
-      const answer = await commit(() => command('tx.level ' + input.level)).catch(() => null);
-      if (answer !== 'ok') throw new OperationError(503, 'The transmitter could not apply the output level.');
-      return { masterLevel: input.level, message: 'On-air level set to ' + input.level + '%.' };
+      requestData.level = input.level;
     }
-    const action = actions.get(input?.action);
-    if (!action) throw new OperationError(400, 'Choose a supported transmitter action.');
-
-    let result;
-    try {
-      result = await commit(() => command(action.command));
-    } catch {
-      throw new OperationError(503, 'The transmitter is unavailable on this host.');
-    }
-    if (result !== 'ok') {
-      throw new OperationError(409, 'The transmitter could not complete that action.');
-    }
-    return { action: input.action, message: action.message };
+    return check ? controls.status(input.operationId, requestData) : controls.start(input.operationId, requestData, onStop);
   }
 
   async function status() {

@@ -11,18 +11,21 @@
   <link rel="stylesheet" href="/assets/transmit.css?v=neon-library">
   <link rel="stylesheet" href="/assets/air-light.css?v=mobile-uptime">
   <link rel="stylesheet" href="/assets/pagination.css">
-  <link rel="stylesheet" href="/assets/studio-console.css?v=neon-library">
+  <link rel="stylesheet" href="/assets/studio-console.css?v=studio-guard">
   <script src="/assets/theme.js?v=neon-library"></script>
   <script type="module" src="/assets/studio-pages.js"></script>
-  <script type="module" src="/assets/transmit.js?v=skip-receipts"></script>
-  <script type="module" src="/assets/library.js?v=neon-library"></script>
-  <script type="module" src="/assets/playlists.js?v=skip-receipts"></script>
-  <script type="module" src="/assets/account.js?v=skip-receipts"></script>
-  <script type="module" src="/assets/program-admin.js?v=viewer"></script>
+  <script type="module" src="/assets/unlock-celebration.js"></script>
+  <script type="module" src="/assets/encoder-install.js"></script>
+  <script type="module" src="/assets/transmit.js?v=mobile-sync-9"></script>
+  <script type="module" src="/assets/library.js?v=studio-guard"></script>
+  <script type="module" src="/assets/playlists.js?v=mobile-sync-9"></script>
+  <script type="module" src="/assets/account.js?v=mobile-sync-9"></script>
+  <script type="module" src="/assets/program-admin.js?v=studio-guard"></script>
   <script type="module" src="/assets/visitors.js?v=viewer"></script>
   <script type="module" src="/assets/listener-telemetry.js?v=known-counts"></script>
 </head>
 <body>
+  <div class="unlock-notice" role="status" data-new-unlocks="<!-- NEW_UNLOCKS -->"></div>
   <header class="transmit-header transmit-shell dashboard-header">
     <a class="transmit-brand" href="/" aria-label="L8Nite RX home">
       <svg class="transmit-mark" viewBox="0 0 56 56" width="44" height="44" aria-hidden="true"><path d="M19.5 20a12 12 0 0 0 0 16m17-16a12 12 0 0 1 0 16M14 15a19 19 0 0 0 0 26m28-26a19 19 0 0 1 0 26"/><circle cx="28" cy="28" r="4"/></svg>
@@ -38,6 +41,10 @@
     </div>
   </header>
 
+  <form data-session-warning class="transmit-shell session-warning" method="post" action="/transmit/logout" hidden>
+    <span role="alert" data-session-warning-label></span>
+    <button type="submit" class="button secondary">Sign in again</button>
+  </form>
   <nav class="studio-nav transmit-shell" aria-label="Transmit pages">
     <a href="#transmit" aria-controls="view-transmit" aria-current="page"><svg class="console-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="2"/><path d="M7.8 7.8a6 6 0 0 0 0 8.4m8.4-8.4a6 6 0 0 1 0 8.4M4.8 4.8a10.2 10.2 0 0 0 0 14.4m14.4-14.4a10.2 10.2 0 0 1 0 14.4"/></svg>Transmit</a>
     <a href="#stats" aria-controls="view-stats"><svg class="console-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M3 20h18M6 16v-4m6 4V5m6 11V9"/></svg>Stats</a>
@@ -218,6 +225,22 @@
       </div>
       <section class="transmit-panel routing-panel" aria-labelledby="routing-title">
         <h2 id="routing-title"><svg class="console-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="2" y="9" width="5" height="6" rx="1"/><path d="M7 12h4m0-6v12m0-12h6m-6 12h6"/><rect x="17" y="3" width="5" height="6" rx="1"/><rect x="17" y="15" width="5" height="6" rx="1"/></svg>Signal routing</h2>
+        <section class="pc-source" data-pc-source aria-labelledby="pc-source-title">
+          <h3 id="pc-source-title">Programme source</h3>
+          <p class="studio-hint" data-session-remaining hidden></p>
+          <p data-pc-current role="status">Checking source…</p>
+          <p class="studio-hint">Select a line-in or USB input from this PC to take over the programme. Keep this studio tab open while broadcasting.</p>
+          <div class="pc-input-picker">
+            <label for="pc-input-device">Recording input</label>
+            <select id="pc-input-device" data-pc-device disabled><option value="">Choose an input</option></select>
+            <button type="button" class="button secondary" data-pc-detect disabled>Find inputs</button>
+          </div>
+          <div class="pc-input-actions">
+            <button type="button" class="button primary" data-pc-take disabled>Broadcast selected input</button>
+            <button type="button" class="button secondary" data-pc-stop disabled>Release PC input</button>
+          </div>
+          <p class="studio-hint" data-pc-feedback role="status"></p>
+        </section>
         <div class="routing-tables">
           <table>
             <caption>Public output</caption>
@@ -238,6 +261,21 @@
             </tbody>
           </table>
         </div>
+        <section class="encoder-install" data-encoder-install aria-labelledby="encoder-install-title">
+          <h3 id="encoder-install-title">Desktop encoder</h3>
+          <p class="studio-hint">Use the standalone encoder to broadcast line-in with the studio tab closed.</p>
+          <a class="button secondary" data-install-windows href="/assets/install-encoder-windows.cmd?v=studio-guard" download hidden>Install for Windows 11</a>
+          <a class="button secondary" data-install-mint href="/assets/l8nite-line-in-encoder.deb?v=studio-guard" download hidden>Install for Linux Mint</a>
+          <p class="studio-hint" data-install-hint hidden></p>
+          <details class="studio-hint">
+            <summary>Broadcast from PC line-in manually</summary>
+            <p>With Python 3.8+ and FFmpeg installed, open the studio tunnel on the PC with the recording input:</p>
+            <p><code>ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:8005:127.0.0.1:8005 your-user@your-server</code></p>
+            <p><a href="/assets/line-in-encoder.py?v=studio-guard" download>Download the line-in encoder</a>. In the download folder run
+              <code>py -3 line-in-encoder.py</code> on Windows 11 or <code>python3 line-in-encoder.py</code> on Linux Mint (requires pactl).</p>
+            <p>Choose an input, enter the studio source password and confirm. Press Ctrl+C to return to scheduled playback.</p>
+          </details>
+        </section>
       </section>
     </section>
 

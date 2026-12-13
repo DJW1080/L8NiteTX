@@ -50,6 +50,8 @@ test('a failed rotation refresh is retried without repeating the file mutation',
   let acknowledge = false, refreshCount = 0;
   const controlSocket = join(dir, 'control.sock');
   const server = createServer(socket => socket.on('data', data => {
+    if (data.toString().trim() === 'tx.selection') return socket.end('{"id":"","revision":"","repeat":true}\nEND\n');
+    if (data.toString().trim() === 'tx.status') return socket.end('stopped\nEND\n');
     assert.equal(data.toString().trim(), 'tx.sync_library');
     refreshCount++;
     socket.end((acknowledge ? 'ok' : 'unavailable') + '\nEND\n');
@@ -107,7 +109,7 @@ async function deletionFixture(t) {
   const music = join(dir, 'music'), staging = join(dir, 'uploads'), playlists = join(dir, 'playlists');
   await Promise.all([music, staging, playlists].map(path => mkdir(path)));
   const pins = createRecordings(playlists, music);
-  const studio = () => createOperations({ libraryPath: music, controlSocket: join(dir, 'unused.sock') });
+  const studio = () => createOperations({ libraryPath: music, controlSocket: join(dir, 'unused.sock'), allowOfflineLibrary: true });
   const track = async name => ({ name, id: libraryFileId(name, await lstat(join(music, name), { bigint: true })) });
   async function add(name, content = 'same recording') {
     await writeFile(join(music, name), content);

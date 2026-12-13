@@ -1,8 +1,10 @@
 import { recordPageOpen } from './assets/visit.js';
-import { mountPlayerBalance } from './assets/player-balance.js';
+import { mountPlayerBalance } from './assets/player-balance.js?v=iphone-audio';
+import { mountTrackArtwork } from './assets/track-artwork.js';
+import { playbackDiagnostics, playbackFailure } from './assets/playback-diagnostics.js?v=apple-recovery';
 import { createStationClock, formatTrackTime, formatUptime } from "./assets/radio-clock.js";
-import { followNativeClock, startBroadcastSync } from "./assets/broadcast-sync.js?v=mobile-clock-4";
-import { mountListenerSpectrum } from "./assets/listener-spectrum.js?v=retained-peaks";
+import { followNativeClock, startBroadcastSync } from "./assets/broadcast-sync.js?v=apple-recovery";
+import { mountListenerSpectrum } from "./assets/listener-spectrum.js?v=audio-recovery";
 import { mountSchedule } from "./assets/schedule.js?v=visible-zone";
 
 const STATION_FALLBACK = "Late-night radio";
@@ -14,8 +16,37 @@ const DEFAULT_VOLUME = 0.7;
 const CONFIRMATION_VOLUME_LIMIT = 0.3;
 const STATUS_INTERVAL = 10000;
 const RETRY_DELAYS = [1000, 2000, 4000, 8000];
-const NATIVE_START_TIMEOUT = 30000;
+const NATIVE_START_TIMEOUT = 20000;
 const NATIVE_STALL_TIMEOUT = 8000;
+
+// The production relay writes complete one-second segments, but their FLAC
+// frame numbers continue across files. Keep the original bytes until the
+// system decoder has produced a usable second of stereo audio.
+function appleBlockOptions(context, diagnostics) {
+  let relayDecoder;
+  async function decode(bytes) {
+    if (!relayDecoder) {
+      let timer;
+      try {
+        const decoded = await Promise.race([
+          context.decodeAudioData(bytes.slice(0)),
+          new Promise((_, reject) => { timer = setTimeout(reject, 1500); }),
+        ]);
+        if (decoded.numberOfChannels === 2 && Math.abs(decoded.duration - 1) < 0.002) return decoded;
+      } catch {
+        // Some Apple decoders reject or stall on a valid standalone segment.
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+    if (!relayDecoder) {
+      diagnostics?.record("using relay decoder");
+      relayDecoder = import("./assets/relay-flac.js?v=apple-recovery");
+    }
+    return (await relayDecoder).decodeRelayFlac(context, bytes);
+  }
+  return { decode, blockTimeout: 5500, concurrency: 5 };
+}
 
 function selectMount(payload, mount) {
   const source = payload.icestats?.source;
@@ -105,6 +136,7 @@ function createPlayer() {
   const collect = (name) => [...document.querySelectorAll(`[data-${name}]`)];
   const playButtons = collect("play");
   const retryButtons = collect("retry");
+  const rejoin = document.querySelector(".player-rejoin");
   const stopDialog = document.querySelector(".stop-dialog");
   const muteButtons = collect("mute");
   const volumeSliders = collect("volume");
@@ -122,7 +154,7 @@ function createPlayer() {
   const uptimeValue = uptime.querySelector("[data-uptime-value]");
   const playbackFeedback = document.querySelector("[data-message]");
   const playbackCaption = document.querySelector("[data-playback-caption]");
-  const artwork = document.querySelector("[data-now-artwork]");
+  const showArtwork = mountTrackArtwork(document.querySelector("[data-now-artwork]"));
   const scheduleZone = document.querySelector("[data-schedule-zone]");
   const aboutZone = document.querySelector("[data-about-zone]");
   const scheduledShow = document.querySelector("[data-scheduled-show]");
@@ -140,23 +172,32 @@ function createPlayer() {
   const AudioEngine = window.AudioContext || window.webkitAudioContext;
   const balanceControl = document.querySelector('[data-player-balance]');
   const balance = balanceControl && mountPlayerBalance(balanceControl, AudioEngine);
-  const mobile = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent) ||
+  const appleMobile = /iPhone|iPad|iPod/i.test(navigator.userAgent) ||
     (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+  const apple = appleMobile || /Macintosh/i.test(navigator.userAgent);
+  const mobile = appleMobile || /Android/i.test(navigator.userAgent);
   const mediaProbe = mobile ? new Audio() : null;
   const nativeFlac = Boolean(mediaProbe?.canPlayType("audio/flac"));
+  // A positive canPlayType result doesn't guarantee that an indefinite
+  // FLAC response will play. Use the studio monitor's output path on iOS.
+  const useStreamOutput = appleMobile && "srcObject" in mediaProbe &&
+    typeof AudioEngine?.prototype?.createMediaStreamDestination === "function";
+  const diagnostics = mobile || apple ? playbackDiagnostics() : undefined;
   let hardwareVolume = false;
   if (nativeFlac) {
     mediaProbe.volume = 0.5;
     hardwareVolume = mediaProbe.volume !== 0.5;
   }
   let nativeAudio;
-  let nativeListenerId;
+  let nativeSession;
   let stopNativeClock;
   let nativeFailures = 0;
   let nativeRetryTimer;
   let nativeProgressTimer;
   let needsPlaybackRetry = false;
   let syncPlayer;
+  let streamAudio;
+  let streamStartTimer;
   let config;
   let settingsPending = false;
   let settingsFailures = 0;
@@ -201,12 +242,14 @@ function createPlayer() {
       button.querySelector("[data-play-label]").textContent = label;
     }
     for (const button of retryButtons) {
-      button.hidden = !needsPlaybackRetry && (Boolean(config) || !settingsFailures);
+      // Settings retries belong to the main player. A blocked stream needs
+      // a direct tap even when the player is hidden or the meter is fullscreen.
+      button.hidden = !needsPlaybackRetry && (Boolean(button.dataset.retry) || Boolean(config) || !settingsFailures);
       button.disabled = settingsPending;
       button.setAttribute("aria-label", config ? "Retry live audio" : "Retry station settings");
     }
     if (nativeFlac) {
-      const usePhoneVolume = hardwareVolume;
+      const usePhoneVolume = hardwareVolume && (!useStreamOutput || Boolean(nativeSession));
       document.querySelector("[data-phone-volume]").hidden = !usePhoneVolume;
       for (const slider of volumeSliders) slider.hidden = usePhoneVolume;
       volumeReading.hidden = usePhoneVolume;
@@ -238,6 +281,8 @@ function createPlayer() {
   }
 
   function renderStreamBuffer() {
+    const showRejoin = phase === "playing" && stopNativeClock?.needsRejoin();
+    if (rejoin.hidden === Boolean(showRejoin)) rejoin.hidden = !showRejoin;
     let ahead = syncPlayer?.buffered() ?? 0;
     if (nativeAudio) {
       const ranges = nativeAudio.buffered;
@@ -249,18 +294,21 @@ function createPlayer() {
       }
     }
     const seconds = ahead.toFixed(1);
-    const label = !shouldPlay ? "Idle" : !ahead && phase === "loading" ? "Buffering" : `${seconds} s`;
+    const unknown = nativeAudio && phase === "playing" && !nativeAudio.buffered.length;
+    const label = !shouldPlay ? "Idle" : needsPlaybackRetry ? "Retry" :
+      unknown ? "—" : !ahead && phase === "loading" ? "Buffering" : `${seconds} s`;
     streamBuffer.value = Math.min(ahead, streamBuffer.max);
     if (bufferLabel.textContent === label) return;
     bufferLabel.textContent = label;
-    streamBuffer.setAttribute("aria-valuetext", shouldPlay ? `${seconds} seconds buffered` : "Idle");
+    streamBuffer.setAttribute("aria-valuetext", unknown ? "Buffer size unavailable" :
+      label.endsWith(" s") ? `${seconds} seconds buffered` : label);
   }
 
   const upcomingCover = document.createElement("img");
   let nextCover;
   function renderTrackTime() {
     const audible = shouldPlay ? (syncPlayer?.nowPlaying?.() ?? stopNativeClock?.nowPlaying?.()) : null;
-    const track = shouldPlay ? audible?.track : (signal === "live" ? observedTrack : null);
+    const track = shouldPlay && !needsPlaybackRetry ? audible?.track : (signal === "live" ? observedTrack : null);
     showTrack(track);
     if (audible?.nextArtwork !== nextCover) {
       nextCover = audible?.nextArtwork;
@@ -303,20 +351,13 @@ function createPlayer() {
 
   function setPhase(next, description = "") {
     phase = next;
-    updateSpectrum(phase);
+    updateSpectrum(needsPlaybackRetry ? "retry" : phase);
     updateQuality();
     message = description;
     updateControls();
     updateSignal();
     updateMessage();
     renderStreamBuffer();
-  }
-
-  function showArtwork(url = null) {
-    if (artwork.getAttribute("src") === url) return;
-    artwork.hidden = true;
-    if (url) artwork.src = url;
-    else artwork.removeAttribute("src");
   }
 
   function stationArtworkPath(candidate) {
@@ -332,12 +373,6 @@ function createPlayer() {
       return null;
     }
   }
-
-  artwork.addEventListener("load", () => {
-    const url = artwork.getAttribute("src");
-    artwork.hidden = !url || artwork.currentSrc !== new URL(url, configUrl).href || !artwork.naturalWidth;
-  });
-  artwork.addEventListener("error", () => { artwork.hidden = true; });
 
   function showTrack(track = null) {
     displayedTrack = track;
@@ -495,14 +530,16 @@ function createPlayer() {
     }
   }
 
+  // Release the transport between attempts. Keep the unlocked element and
+  // its optional Web Audio source together until the listener stops.
   function releaseNativeAudio() {
+    diagnostics?.release();
     clearTimeout(nativeRetryTimer);
     nativeRetryTimer = undefined;
     clearTimeout(nativeProgressTimer);
     if (nativeAudio) {
       const audio = nativeAudio;
       nativeAudio = undefined;
-      balance?.detachNative();
       stopNativeClock?.();
       stopNativeClock = undefined;
       audio.onplaying = audio.onwaiting = audio.onerror = audio.onended = audio.onpause = null;
@@ -513,15 +550,36 @@ function createPlayer() {
     }
   }
 
-  function stopPlayback(next = "idle", description = "") {
-    shouldPlay = false;
-    nativeListenerId = undefined;
-    needsPlaybackRetry = false;
-    nativeFailures = 0;
-    releaseNativeAudio();
+  function detachStreamOutput(audio) {
+    clearTimeout(streamStartTimer);
+    audio.onpause = audio.onended = audio.onerror = null;
+    audio.pause();
+    for (const track of audio.srcObject?.getTracks() ?? []) track.stop();
+    audio.srcObject = null;
+    audio.remove();
+  }
+
+  function releaseBlockPlayback() {
+    if (streamAudio) {
+      const audio = streamAudio;
+      streamAudio = undefined;
+      diagnostics?.release();
+      detachStreamOutput(audio);
+      if ("mediaSession" in navigator) navigator.mediaSession.playbackState = "paused";
+    }
     syncPlayer?.stop();
     syncPlayer = undefined;
     balance?.stop();
+  }
+
+  function stopPlayback(next = "idle", description = "") {
+    if (nativeSession || streamAudio || syncPlayer) diagnostics?.record("stop");
+    shouldPlay = false;
+    nativeSession = undefined;
+    needsPlaybackRetry = false;
+    nativeFailures = 0;
+    releaseNativeAudio();
+    releaseBlockPlayback();
     setAudioSessionType("auto");
     if (stopDialog?.open) {
       stopDialog.close();
@@ -588,13 +646,14 @@ function createPlayer() {
     await Promise.all([program, refreshNowPlaying(signal === "live" ? reportedTrack : null, streamStartedAt, poll)]);
   }
 
-  function reconnectNative(audio, error) {
-    if (!shouldPlay || audio !== nativeAudio) return;
+  function scheduleNativeRetry(reason, startupTimedOut = false) {
+    diagnostics?.record(reason);
     releaseNativeAudio();
+    nativeSession.startTimeouts = startupTimedOut ? nativeSession.startTimeouts + 1 : 0;
     const delay = RETRY_DELAYS[nativeFailures];
-    if (error?.name === "NotAllowedError" || delay === undefined) {
+    if (reason === "policy" || nativeSession.startTimeouts >= 2 || delay === undefined) {
       needsPlaybackRetry = true;
-      setPhase("loading", error?.name === "NotAllowedError"
+      setPhase("loading", reason === "policy"
         ? "Tap Retry to resume live audio." : "Live audio is unavailable. Tap Retry to reconnect.");
       return;
     }
@@ -612,21 +671,37 @@ function createPlayer() {
   }
 
   function startNativePlayback() {
-    if (!shouldPlay || nativeAudio) return;
+    if (!shouldPlay || !nativeSession || nativeAudio) return;
     clearTimeout(nativeRetryTimer);
     nativeRetryTimer = undefined;
     needsPlaybackRetry = false;
     setPhase("loading", "Joining live broadcast…");
-    let audio;
+    const session = nativeSession;
+    const audio = session.audio;
+    const attempt = ++session.attempt;
+    nativeAudio = audio;
+    // The element is shared. A late play() rejection, clock result or timer
+    // from the previous source must not tear down its replacement.
+    const current = () => session === nativeSession && session.attempt === attempt && nativeAudio === audio;
+    const reconnect = reason => { if (current()) scheduleNativeRetry(reason); };
+    const failed = error => reconnect(playbackFailure(error, audio.error));
     try {
-      audio = new Audio();
-      nativeAudio = audio;
-      nativeListenerId ??= newSessionId();
-      const stream = syncUrl.href + "/mobile-" + nativeListenerId;
-      const attempt = "?connection=" + newSessionId();
-      audio.src = stream + ".flac" + attempt;
-      const timingUrl = stream + ".json" + attempt;
-      stopNativeClock = followNativeClock(audio, () => getJson(timingUrl, 3500), () => reconnectNative(audio));
+      diagnostics?.watch(audio, attempt);
+      const stream = syncUrl.href + "/mobile-" + session.id;
+      const query = "?connection=" + newSessionId() + "&attempt=" + attempt + "&align=" + session.align;
+      audio.src = stream + ".flac" + query;
+      const timingUrl = stream + ".json" + query;
+      stopNativeClock = followNativeClock(audio, () => getJson(timingUrl, 3500), startAheadMs => {
+        if (!current()) return;
+        if (!Number.isFinite(startAheadMs)) return reconnect("clock reset");
+        // The transport is healthy. Re-use the gesture-activated element and
+        // time the next block for this decoder without a network backoff.
+        diagnostics?.record("timing correction");
+        session.align = startAheadMs;
+        releaseNativeAudio();
+        setPhase("loading", "Aligning live audio…");
+        startNativePlayback();
+      });
       let firstPosition;
       // Some native decoders freeze at the end of their buffer after a socket
       // failure without firing "error" or "ended". Allow longer for a cold join.
@@ -634,9 +709,11 @@ function createPlayer() {
         clearTimeout(nativeProgressTimer);
         const position = audio.currentTime;
         nativeProgressTimer = setTimeout(() => {
-          if (nativeAudio !== audio) return;
+          if (!current()) return;
           if (audio.currentTime === position) {
-            reconnectNative(audio);
+            // Give a cold relay one fresh connection, then expose a direct
+            // retry instead of spending the full backoff budget in silence.
+            scheduleNativeRetry("timeout", firstPosition === undefined);
             return;
           }
           if (audio.currentTime - firstPosition >= NATIVE_STALL_TIMEOUT / 1000) nativeFailures = 0;
@@ -644,7 +721,7 @@ function createPlayer() {
         }, timeout);
       }
       audio.onplaying = () => {
-        if (nativeAudio !== audio) return;
+        if (!current()) return;
         if (firstPosition === undefined) {
           firstPosition = audio.currentTime;
           watchProgress(NATIVE_STALL_TIMEOUT);
@@ -653,38 +730,133 @@ function createPlayer() {
         if ("mediaSession" in navigator) navigator.mediaSession.playbackState = "playing";
       };
       audio.onwaiting = () => {
-        if (nativeAudio === audio) setPhase("loading", "Buffering live audio…");
+        if (current()) setPhase("loading", "Buffering live audio…");
       };
-      audio.onerror = audio.onended = () => reconnectNative(audio);
+      audio.onerror = failed;
+      audio.onended = () => reconnect("ended");
       audio.onpause = () => {
-        if (nativeAudio === audio && audio.paused && !audio.error && !audio.ended) stopPlayback();
+        if (current() && audio.paused && !audio.error && !audio.ended) {
+          diagnostics?.record("native pause");
+          stopPlayback();
+        }
       };
       watchProgress(NATIVE_START_TIMEOUT);
       updateVolume();
-      audio.play().catch(error => reconnectNative(audio, error));
+      audio.play().catch(failed);
       balance?.attachNative(audio);
     } catch (error) {
-      reconnectNative(audio, error);
+      failed(error);
     }
   }
 
-  function retryNativePlayback() {
-    if (!shouldPlay || nativeAudio) return;
-    nativeFailures = 0;
+  function startContinuousPlayback() {
+    nativeSession = { audio: new Audio(), id: newSessionId(), attempt: 0, startTimeouts: 0, align: 150 };
     startNativePlayback();
   }
 
-  if (nativeFlac) {
+  function retryPlayback() {
+    if (!shouldPlay || nativeAudio || streamAudio) return;
+    nativeFailures = 0;
+    if (useStreamOutput && needsPlaybackRetry) {
+      // A fresh gesture can authorise the alternate output. Never run
+      // both transports or cycle between them without a listener tap.
+      if (!nativeSession && nativeFlac) return startContinuousPlayback();
+      nativeSession = undefined;
+      balance?.stop();
+      return startStreamOutput();
+    }
+    if (!nativeSession) return;
+    nativeSession.startTimeouts = 0;
+    startNativePlayback();
+  }
+
+  if (nativeFlac || useStreamOutput) {
     if ("mediaSession" in navigator) {
       const media = navigator.mediaSession;
       if ("MediaMetadata" in window) media.metadata = new MediaMetadata({ title: "L8Nite TX", artist: "Live radio" });
       for (const [action, handler] of Object.entries({
-        play: () => { if (shouldPlay) retryNativePlayback(); else togglePlayback(); },
+        play: () => { if (shouldPlay) retryPlayback(); else togglePlayback(); },
         pause: () => stopPlayback(),
         stop: () => stopPlayback(),
       })) {
         try { media.setActionHandler(action, handler); } catch {}
       }
+    }
+  }
+
+  function startStreamOutput() {
+    needsPlaybackRetry = false;
+    setPhase("loading", "Joining live broadcast…");
+    const audio = streamAudio = new Audio();
+    let context, route;
+    let ready = false;
+    let direct = false;
+    let scheduled = false;
+    const current = () => streamAudio === audio && shouldPlay;
+    function update() {
+      if (!current()) return;
+      const playing = ready && scheduled;
+      setPhase(playing ? "playing" : "loading", playing ? "" : "Joining live broadcast…");
+      if (playing && "mediaSession" in navigator) navigator.mediaSession.playbackState = "playing";
+    }
+    function failed(_, stage = "audio output") {
+      if (!current()) return;
+      diagnostics?.record(stage);
+      if (!syncPlayer && context) void context.close().catch(() => {});
+      releaseBlockPlayback();
+      needsPlaybackRetry = true;
+      const retry = nativeFlac ? "Tap Retry to try the other audio connection." : "Tap Retry to resume live audio.";
+      setPhase("loading", "Interrupted during " + stage + ". " + retry);
+    }
+    function useSpeakers() {
+      if (!current() || direct) return;
+      direct = true;
+      try {
+        // Keep the clock, gain and balance graph, but only one audible sink.
+        // Disconnect first so a late play() result cannot double the sound.
+        route.disconnect();
+        diagnostics?.release();
+        detachStreamOutput(audio);
+        route.connect(context.destination);
+        diagnostics?.record("direct speaker output");
+        ready = true;
+        update();
+      } catch {
+        failed();
+      }
+    }
+    try {
+      // Keep the public clock and audience accounting. Decode the same
+      // complete blocks as Transmit, then send them to one media element.
+      context = new AudioEngine({ latencyHint: "interactive" });
+      const output = context.createMediaStreamDestination();
+      route = context.createGain();
+      route.connect(output);
+      audio.hidden = true;
+      audio.preload = "none";
+      document.body.append(audio);
+      diagnostics?.watch(audio, 1);
+      diagnostics?.record("synchronised blocks");
+      audio.onerror = audio.onended = useSpeakers;
+      audio.onpause = () => {
+        if (current() && ready && audio.paused && !audio.error && !audio.ended) stopPlayback();
+      };
+      audio.srcObject = output.stream;
+      syncPlayer = startBroadcastSync(context, syncUrl, 0, 0,
+        playing => { scheduled = playing; update(); }, failed, balance?.desktopOutput(context, route) ?? route,
+        appleBlockOptions(context, diagnostics));
+      updateVolume();
+      // Both context.resume() above and play() must run during the tap.
+      streamStartTimer = setTimeout(useSpeakers, 4000);
+      audio.play().then(() => {
+        if (!current() || direct) return;
+        clearTimeout(streamStartTimer);
+        ready = true;
+        update();
+      }, useSpeakers);
+    } catch {
+      if (syncPlayer) useSpeakers();
+      else failed();
     }
   }
 
@@ -707,14 +879,16 @@ function createPlayer() {
     setPhase("loading", "Joining live broadcast…");
     try {
       setAudioSessionType("playback");
-      if (nativeFlac) {
-        startNativePlayback();
-        return;
-      }
+      if (useStreamOutput) return startStreamOutput();
+      if (nativeFlac) return startContinuousPlayback();
       const context = new AudioEngine({ latencyHint: "interactive" });
+      diagnostics?.begin();
       syncPlayer = startBroadcastSync(context, syncUrl, muted ? 0 : volume, 0,
         playing => setPhase(playing ? "playing" : "loading", playing ? "" : "Joining live broadcast…"),
-        reason => stopPlayback("error", reason), balance?.desktopOutput(context));
+        (reason, stage) => {
+          diagnostics?.record(stage);
+          stopPlayback("error", apple ? "Interrupted during " + stage + ". Tap Play to reconnect." : reason);
+        }, balance?.desktopOutput(context), apple ? appleBlockOptions(context, diagnostics) : undefined);
     } catch {
       stopPlayback("error", "Could not start live audio. Tap play to retry.");
     }
@@ -728,9 +902,14 @@ function createPlayer() {
   });
   stopDialog?.addEventListener("close", updateVolume);
   for (const button of playButtons) button.addEventListener("click", togglePlayback);
+  rejoin.querySelector("[data-rejoin]").addEventListener("click", () => {
+    if (!nativeAudio || !shouldPlay || phase !== "playing") return;
+    releaseNativeAudio();
+    retryPlayback();
+  });
   for (const button of retryButtons) {
     button.addEventListener("click", () => {
-      if (needsPlaybackRetry) retryNativePlayback();
+      if (needsPlaybackRetry) retryPlayback();
       else if (!config && !settingsPending) {
         settingsFailures = 0;
         void loadStation();

@@ -107,9 +107,6 @@ export function createPlaylistScheduler({ directory, schedule, playlists, now = 
   }
 
   async function run(at, minute) {
-    const { entries, timeZone } = await schedule.get();
-    const { time } = stationMinute(at, timeZone);
-    if (!entries.some(entry => entry.playlistId && entry.start === time)) return;
     // Publication uses this same queue. Resolve the current slot and claim it only
     // after preceding edits commit, keeping the lock through the transmitter decision.
     await playlists.withScheduledPlayout(activate => runPublished(at, minute, activate));

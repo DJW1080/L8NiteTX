@@ -97,8 +97,13 @@ test('viewer login unlocks balance and Neon themes without changing studio permi
   const origin = 'http://127.0.0.1:' + server.address().port;
   const send = (path, method = 'GET', cookie = '', body) => fetch(origin + basePath + '/transmit' + path,
     { method, headers: { cookie, origin }, redirect: 'manual', body });
-  const signIn = (username, password, theme = 'dark') => send('/login', 'POST', '', new URLSearchParams({ username, password, theme }));
+  const signIn = (username, password, theme = 'dark', cookies = '') => send('/login', 'POST', cookies, new URLSearchParams({ username, password, theme }));
   const session = response => response.headers.getSetCookie()[0].split(';')[0];
+  assert.equal((await send('/line-in', 'POST')).status, 401);
+  const newUnlocks = async cookie => {
+    const response = await send('', 'GET', cookie);
+    return (await response.text()).match(/data-new-unlocks="([^"]*)"/)[1];
+  };
 
   const rejected = await signIn('l8nite', 'wrong!', 'neon');
   assert.equal(rejected.status, 401);
@@ -110,6 +115,9 @@ test('viewer login unlocks balance and Neon themes without changing studio permi
   assert.match(sessionHeader, /Path=\/projects\/test\/transmit; HttpOnly/);
   assert.match(unlock, /l8nite-balance=1; Path=\/projects\/test\/;.*Max-Age=31536000/);
   const cookie = session(viewer);
+  await send('', 'HEAD', cookie);
+  assert.equal(await newUnlocks(cookie), 'balance');
+  assert.equal(await newUnlocks(cookie), '');
   assert.match(await (await send('', 'GET', cookie)).text(), /data-studio-role="viewer"/);
   for (const method of ['GET', 'HEAD']) assert.equal((await send('/library', method, cookie)).status, 200);
   assert.equal((await send('/visitors', 'GET', cookie)).status, 403);
@@ -119,7 +127,7 @@ test('viewer login unlocks balance and Neon themes without changing studio permi
     ['/playlists/activate','GET'], ['/playlists/activate','POST'], ['/playlists/repeat','POST'],
     ['/playlists/abcdef01-1234-1234-1234-123456789012', 'PUT'],
     ['/playlists/abcdef01-1234-1234-1234-123456789012', 'DELETE'],
-    ...['POST','PUT','DELETE'].map(method => ['/microphone',method]),
+    ...['POST','PUT','DELETE'].flatMap(method => [['/microphone',method], ['/line-in',method]]),
   ]) assert.equal((await send(route, method, cookie)).status, 403, method + ' ' + route);
   const logout = await send('/logout', 'POST', cookie);
   assert.equal(logout.status, 303);
@@ -129,12 +137,22 @@ test('viewer login unlocks balance and Neon themes without changing studio permi
   assert.equal((await send('/library','GET','l8nite-balance=1')).status, 401);
   const neon = await signIn('l8nite', 'l8nite', 'neon');
   assert.match(neon.headers.getSetCookie()[2], /^l8nite-bonus-themes=1; Path=\/projects\/test\/;.*Max-Age=31536000/);
+  assert.deepEqual((await Promise.all([newUnlocks(session(neon)), newUnlocks(session(neon))])).sort(), ['', 'balance bonus-themes']);
   const neonLogout = await send('/logout', 'POST', session(neon));
   assert.deepEqual(neonLogout.headers.getSetCookie(), logout.headers.getSetCookie());
   assert.equal((await send('/library', 'GET', 'l8nite-bonus-themes=1')).status, 401);
+  const themesOnly = await signIn('l8nite', 'l8nite', 'neon', 'l8nite-balance=1');
+  assert.equal(await newUnlocks(session(themesOnly)), 'bonus-themes');
+  const returning = await signIn('l8nite', 'l8nite', 'neon', 'l8nite-balance=1; l8nite-bonus-themes=1');
+  assert.equal(await newUnlocks(session(returning)), '');
   const admin = await signIn('fixture',password, 'neon');
   assert.equal(admin.status,303);
+  const crossOriginInput = await fetch(origin + basePath + '/transmit/line-in', {
+    method: 'POST', headers: { cookie: session(admin), origin: 'https://other.example' },
+  });
+  assert.equal(crossOriginInput.status, 403);
   assert.equal(admin.headers.getSetCookie().length, 1);
+  assert.equal(await newUnlocks(session(admin)), '');
   assert.match(await (await send('','GET',session(admin))).text(), /data-studio-role="admin"/);
 });
 

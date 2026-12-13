@@ -52,7 +52,9 @@ test('library memberships follow available recordings, playlist edits and repeat
   await api.save({ name: 'After hours', revision: second.revision,
     trackIds: [rows.find(t => t.name === 'renamed.mp3').id] }, second.id);
   assert.deepEqual(Object.values((await api.memberships()).memberships), [['After hours']]);
-  await api.remove(second.id, async () => ({ entries: [] }));
+  const latest = JSON.parse(await readFile(saved)).find(p => p.id === second.id);
+  await assert.rejects(api.remove(second.id, async () => ({ entries: [] }), second.revision), { status: 409 });
+  await api.remove(second.id, async () => ({ entries: [] }), latest.revision);
   assert.deepEqual(Object.keys((await api.memberships()).memberships), []);
 });
 
@@ -270,4 +272,21 @@ test('a cold page returns counts before verification finishes and polls share th
   assert.equal(opened, 1);
   await rename(f.file, join(f.dir, 'removed'));
   assert.equal((await api.list(options)).playlists[0].tracks[0].available, false);
+});
+
+test('a retried playlist creation returns the original ID after restart and keeps intentional duplicates separate', async t => {
+  const { api, makeApi, listTracks } = await fixture(t);
+  const track = (await listTracks()).tracks[0];
+  const input = { name: 'Sunrise', trackIds: [track.id], creationId: randomUUID() };
+  const [first, duplicate] = await Promise.all([api.save(input), api.save(input)]);
+  assert.deepEqual(duplicate, first);
+  const again = makeApi();
+  assert.deepEqual(await again.save(input), first);
+  await assert.rejects(again.save({ ...input, trackIds: [] }), { status: 409 });
+  const next = await again.save({ ...input, creationId: randomUUID() });
+  assert.notEqual(next.id, first.id);
+  const current = (await again.list()).playlists.find(entry => entry.id === first.id);
+  await again.save({ name: 'Sunrise (updated)', trackIds: input.trackIds, revision: current.revision }, first.id);
+  assert.deepEqual(await api.save(input), first);
+  assert.equal((await api.choices()).find(e => e.id === first.id).name, 'Sunrise (updated)');
 });

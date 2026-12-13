@@ -35,6 +35,8 @@ class FullUpdateRecoveryTests(unittest.TestCase):
         for service in SERVICES:
             (self.root / "services" / service).write_text("active")
         self.journal = self.root / "pending"
+        self.actions = self.root / "changes.log"
+        self.actions.touch()
 
     def run_installer(self, action, host="station.test"):
         # Use real snapshot, publication, restore and cleanup code. Only the
@@ -55,22 +57,34 @@ rollback_ready=false; staged_site=; staged_admin=; checkdir=
 deployment=srv; existing_nginx=true; touched_services=; enablement_changes=
 fail() { echo "$*" >&2; exit 1; }
 nginx() { return 0; }
+runuser() { shift 3; "$@"; }
 systemctl() {
     case "$1" in
         is-enabled) echo enabled ;;
         is-active) test "$(cat "$root/services/${3%.service}")" = active ;;
-        stop) echo stopped > "$root/services/${2%.service}" ;;
-        restart|reload-or-restart) echo active > "$root/services/${2%.service}" ;;
-        daemon-reload|reset-failed) return 0 ;;
+        stop|restart|reload-or-restart)
+            echo "$*" >> "$root/changes.log"
+            if [ "$1" = stop ]; then echo stopped; else echo active; fi > "$root/services/${2%.service}"
+            ;;
+        daemon-reload|reset-failed|enable) return 0 ;;
         *) echo "Unexpected systemctl $*" >&2; return 2 ;;
     esac
 }
 python3() {
     if [ "$2" = "$project/deploy/check-feed.py" ]; then
         case "$3" in
-            preflight) echo on-air ;;
+            safe-to-restart)
+                echo probe >> "$root/probes"
+                if [ -e "$root/block-$(wc -l < "$root/probes")" ]; then return 1; fi
+                echo on-air ;;
             pages) test -f "$5" && cmp -s "$5" "$www/index.html" && test ! -f "$root/$(cat "$5").broken" ;;
-            verify) test ! -f "$root/feed-down" ;;
+            verify)
+                echo "$5" > "$root/verified"
+                if [ -d "$journal/playlist-state" ]; then
+                    test -d "$config/update-pending" || return 1
+                    if [ -e "$root/kill-recovery" ]; then kill -KILL $$; fi
+                fi
+                test ! -f "$root/feed-down" ;;
         esac
     else
         command python3 "$@"
@@ -82,6 +96,56 @@ resume_install
 """ + action
         return subprocess.run(["sh", "-c", script, "installer", str(self.root), host],
                               text=True, capture_output=True, timeout=20)
+
+    def defer_at_probe(self, number):
+        # Exercise the real cutover path using only disposable services and files.
+        (self.root / f"block-{number}").touch()
+        section = INSTALLER[INSTALLER.index('if [ -f "$library/playlists/saved.json" ]'):
+                            INSTALLER.index('systemctl restart l8nite-icecast.service l8nite-tx.service')]
+        result = self.run_installer("""
+admin_unit=$root/unit
+mkdir -p "$system_units"
+echo original > "$system_units/l8nite-tx.service"
+runuser() { if [ "$6" = --apply ]; then echo migrated > "$library/playlists/saved.json"; fi; }
+install() { echo staged > "$system_units/l8nite-tx.service"; }
+save_full_journal
+cp "$project/public/index.html" "$www/index.html"
+cp "$project/admin/server.mjs" "$admin/server.mjs"
+echo staged > "$config/station.liq"
+""" + section + """
+echo unexpected-restart >> "$root/changes.log"
+""")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Full update deferred", result.stderr)
+        self.assertEqual(len((self.root / "probes").read_text().splitlines()), number)
+        self.assertFalse(self.journal.exists())
+        self.assertFalse((self.root / "config/station.liq").exists())
+        self.assertEqual((self.root / "units/l8nite-tx.service").read_text().strip(), "original")
+        self.assertEqual((self.root / "web/index.html").read_text(), "previous release")
+        self.assertEqual((self.root / "admin/server.mjs").read_text(), "previous release")
+        self.assertEqual((self.root / "services/l8nite-admin").read_text().strip(), "active")
+        if number > 1:
+            self.assertEqual((self.root / "verified").read_text().strip(), "fresh")
+
+    def test_live_aux_preflight_never_stages_release(self):
+        self.defer_at_probe(1)
+        self.assertEqual(self.actions.read_text(), "")
+
+    def test_browser_aux_during_staging_defers_before_admin_stop(self):
+        self.defer_at_probe(2)
+        self.assertEqual(self.actions.read_text(), "")
+
+    def test_live_encoder_during_migration_keeps_radio_services_running(self):
+        self.defer_at_probe(3)
+        self.assertEqual((self.root / "library/playlists/saved.json").read_text(), "previous playlists")
+        changes = self.actions.read_text().splitlines()
+        self.assertIn("stop l8nite-admin.service", changes)
+        self.assertTrue(all(line in ("stop l8nite-admin.service", "restart l8nite-admin") for line in changes))
+
+    def test_no_saved_playlists_still_checks_before_studio_stop(self):
+        (self.root / "library/playlists/saved.json").unlink()
+        self.defer_at_probe(2)
+        self.assertEqual(self.actions.read_text(), "")
 
     def interrupt(self, after_stop=False):
         commands = """
@@ -119,6 +183,55 @@ echo new > "$library/playlists/active.json"
         self.interrupt(after_stop=True)
         self.assertEqual((self.root / "services/l8nite-admin").read_text().strip(), "stopped")
         self.verify_restored()
+
+    def test_recovery_keeps_old_audio_and_guard_across_a_second_interruption(self):
+        old = self.root / "admin/server.mjs"
+        old.write_text("export function createAdminHandler() {}")
+        sample = ROOT / "samples/night-bus.mp3"
+        digest = hashlib.sha256(sample.read_bytes()).hexdigest()
+        playlists = self.root / "library/playlists"
+        folder = playlists / "playout" / digest
+        folder.mkdir(parents=True)
+        pin = folder / sample.name
+        marker = folder / (".owner-" + hashlib.sha256(pin.name.encode()).hexdigest() + "-" + "f"*64)
+        marker.touch()
+        shutil.copyfile(sample, pin)
+        pin.chmod(0o440)
+        selected = {"tracks": [str(pin), str(folder / "already-deleted.mp3")]}
+        (playlists / "active.json").write_text(json.dumps(selected))
+        # Simulate a failed cutover that pruned a whole original digest directory.
+        result = self.run_installer("""
+save_full_journal
+systemctl stop l8nite-admin.service
+hold_studio
+python3 -I "$project/deploy/update-state.py" save-playlists "$journal/playlist-state" "$library/playlists"
+echo new-studio > "$admin/server.mjs"
+rm -r "$library/playlists/playout"
+echo '{"tracks":[]}' > "$library/playlists/active.json"
+kill -KILL $$
+""")
+        self.assertEqual(result.returncode, -signal.SIGKILL, result.stderr)
+        hold = self.root / "config/update-pending"
+        legacy = self.root / "units/l8nite-admin.service.d/l8nite-recovery.conf"
+        self.assertTrue(hold.is_dir())
+        fault = self.root / "kill-recovery"
+        fault.touch()
+        result = self.run_installer(":")
+        self.assertEqual(result.returncode, -signal.SIGKILL, result.stderr)
+        self.assertTrue(hold.is_dir())
+        self.assertTrue(legacy.is_file())
+        self.assertEqual(json.loads((playlists / "active.json").read_text()), selected)
+        self.assertEqual(pin.read_bytes(), sample.read_bytes())
+        self.assertEqual(pin.stat().st_mode & 0o777, 0o440)
+        self.assertTrue(marker.exists())
+        self.assertFalse((folder / "already-deleted.mp3").exists())
+        subprocess.run(["ffmpeg", "-v", "error", "-xerror", "-i", pin, "-f", "null", "-"], check=True)
+        fault.unlink()
+        result = self.run_installer(":")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(hold.is_symlink())
+        self.assertFalse(legacy.exists())
+        self.assertFalse(self.journal.exists())
 
     def test_failed_feed_check_retains_recoverable_snapshot(self):
         self.interrupt()
@@ -208,6 +321,7 @@ class ReplacementHostTests(unittest.TestCase):
         shutil.copytree(ROOT/"admin", project/"admin")
         shutil.copyfile(ROOT/"deploy/install.sh", project/"deploy/install.sh")
         receipt = updater.release_manifest(project, Path("/srv/l8nitetx/html"), admin, "srv", "station.test", [])
+        receipt["installed"]["/etc/l8nite-tx/station.liq"] = hashlib.sha256(b"original station configuration").hexdigest()
         sample = ROOT / "samples/night-bus.mp3"
         digest = hashlib.sha256(sample.read_bytes()).hexdigest()
         track_id = "e5c36ecd-225e-4e7a-b223-57a03528b863"
@@ -232,6 +346,13 @@ class ReplacementHostTests(unittest.TestCase):
         verify = ["python3", "-IB", ROOT/"deploy/static-update.py", "check-restore", project, backup]
         result = subprocess.run(verify, check=True, capture_output=True)
         self.assertTrue(json.loads(result.stdout)["existing_nginx"])
+        bad = work / "conflicting.tar.gz"
+        save("etc/l8nite-tx/station.liq", "different configuration despite matching manifest")
+        with tarfile.open(bad, "w:gz") as output:
+            output.add(archive_tree / "etc", arcname="etc")
+        conflict = subprocess.run([*verify[:-1], bad], capture_output=True)
+        self.assertNotEqual(conflict.returncode, 0)
+        self.assertIn(b"station.liq", conflict.stderr)
         (project/"public/index.html").write_bytes(b"different release")
         self.assertNotEqual(subprocess.run(verify, capture_output=True).returncode, 0)
         shutil.copyfile(ROOT/"public/index.html", project/"public/index.html")

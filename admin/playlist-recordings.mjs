@@ -19,7 +19,7 @@ const ownerMarker = /^[.]owner-([a-f0-9]{64})-([a-f0-9]{64})$/;
 const nameKey = name => createHash('sha256').update(name).digest('hex');
 const ownerKey = info => nameKey([info.dev, info.ino, info.birthtimeNs].join(':'));
 
-async function syncDirectory(path) {
+export async function syncDirectory(path) {
   if (process.platform === 'win32') return;
   const dir = await open(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
   try { await dir.sync(); } finally { await dir.close(); }
@@ -197,46 +197,77 @@ export function createRecordings(directory, libraryPath, stagingPath = join(dirn
     if (owner) await markOwner(dirname(path), owner, name);
   }
 
+  // Use the identical ownership decision before and after the deletion rename.
+  // Before the rename, exclude the source path as though it had already moved.
+  async function retiredPins(source, folder, digest) {
+    const removed = new Set();
+    const entries = await readdir(folder, { withFileTypes: true });
+    const markers = entries.filter(entry => ownerMarker.test(entry.name));
+    const liveOwners = new Map();
+    let retiredOwner;
+    if (markers.length) {
+      const deleted = await lstat(source, { bigint: true });
+      retiredOwner = ownerKey(deleted);
+      for (const item of await readdir(libraryPath, { withFileTypes: true })) {
+        if (!item.isFile() || join(libraryPath, item.name) === source) continue;
+        const info = await lstat(join(libraryPath, item.name), { bigint: true }).catch(error => {
+          if (error.code !== 'ENOENT') throw error;
+        });
+        if (info?.isFile() && info.size === deleted.size) {
+          liveOwners.set(ownerKey(info), item.name);
+        }
+      }
+    }
+    const keptPins = new Set();
+    for (const entry of entries) {
+      if (!entry.isFile()) throw new Error('Unexpected entry in the recording cache.');
+      if (ownerMarker.test(entry.name)) continue;
+      const key = nameKey(entry.name);
+      let owner = join(libraryPath, entry.name) !== source && await liveOwner(entry.name, digest);
+      for (const marker of markers) {
+        if (owner) break;
+        const [, pinKey, sourceKey] = ownerMarker.exec(marker.name);
+        const name = liveOwners.get(sourceKey);
+        if (pinKey === key && sourceKey !== retiredOwner && name) owner = await liveOwner(name, digest);
+      }
+      if (owner) keptPins.add(key);
+      else removed.add(join(folder, entry.name));
+    }
+    for (const marker of markers) {
+      const [, pinKey, sourceKey] = ownerMarker.exec(marker.name);
+      if (!keptPins.has(pinKey) || !liveOwners.has(sourceKey)) removed.add(join(folder, marker.name));
+    }
+    return removed;
+  }
+
+  async function protectsSelection(track, paths, playable) {
+    const source = join(libraryPath, track.name);
+    const digest = await identify(track);
+    const folder = join(root, digest);
+    const removed = await hasDirectory(root) && await hasDirectory(folder)
+      ? await retiredPins(source, folder, digest) : new Set();
+    removed.add(source);
+    if (!paths.some(path => removed.has(path))) return true;
+    for (const path of new Set(paths)) {
+      if (removed.has(path)) continue;
+      try {
+        const info = await lstat(path);
+        if (!info.isFile() || !info.size) continue;
+        const ref = pinned(path);
+        if (ref && await checksum(path) !== ref.digest) continue;
+        if (await playable(path)) return true;
+      } catch (error) {
+        if (error.code !== 'ENOENT') throw error;
+      }
+    }
+    return false;
+  }
+
   async function finishDeletion(staged, digest) {
     if (await hasDirectory(root)) {
       const folder = join(root, digest);
       if (await hasDirectory(folder)) {
-        const entries = await readdir(folder, { withFileTypes: true });
-        const markers = entries.filter(entry => ownerMarker.test(entry.name));
-        const liveOwners = new Map();
-        let retiredOwner;
-        if (markers.length) {
-          const deleted = await lstat(staged, { bigint: true });
-          retiredOwner = ownerKey(deleted);
-          for (const item of await readdir(libraryPath, { withFileTypes: true })) {
-            if (!item.isFile()) continue;
-            const info = await lstat(join(libraryPath, item.name), { bigint: true }).catch(error => {
-              if (error.code !== 'ENOENT') throw error;
-            });
-            if (info?.isFile() && info.size === deleted.size) {
-              liveOwners.set(ownerKey(info), item.name);
-            }
-          }
-        }
-        const keptPins = new Set();
-        for (const entry of entries) {
-          if (!entry.isFile()) throw new Error('Unexpected entry in the recording cache.');
-          if (ownerMarker.test(entry.name)) continue;
-          const key = nameKey(entry.name);
-          let owner = await liveOwner(entry.name, digest);
-          for (const marker of markers) {
-            if (owner) break;
-            const [, pinKey, sourceKey] = ownerMarker.exec(marker.name);
-            const name = liveOwners.get(sourceKey);
-            if (pinKey === key && sourceKey !== retiredOwner && name) owner = await liveOwner(name, digest);
-          }
-          if (owner) keptPins.add(key);
-          else await unlink(join(folder, entry.name));
-        }
-        for (const marker of markers) {
-          const [, pinKey, sourceKey] = ownerMarker.exec(marker.name);
-          if (!keptPins.has(pinKey) || !liveOwners.has(sourceKey)) await unlink(join(folder, marker.name));
-        }
+        for (const path of await retiredPins(staged, folder, digest)) await unlink(path);
         await syncDirectory(folder);
         await removeEmptyFolder(folder);
       }
@@ -304,5 +335,5 @@ export function createRecordings(directory, libraryPath, stagingPath = join(dirn
       throw new OperationError(503, 'Track removed from the library. Permanent deletion is awaiting storage cleanup.');
     }
   }
-  return { identify, pinned, pin, adoptPin, prune, discard, retire, recoverDeletions, root, checksum };
+  return { identify, pinned, pin, adoptPin, prune, discard, protectsSelection, retire, recoverDeletions, root, checksum };
 }
