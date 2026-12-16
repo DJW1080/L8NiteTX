@@ -1,5 +1,5 @@
 import { confirmOperation, transmitRequest } from './transmit-api.js?v=studio-guard';
-import { refreshStatus } from './transmit.js?v=studio-source';
+import { refreshStatus } from './transmit.js?v=desk';
 import { createPager } from './pagination.js';
 import { byAdded, displayTrack, findTracks } from './track-search.js?v=recent';
 

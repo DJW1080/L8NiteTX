@@ -4,6 +4,7 @@ import { waitForInput, watchInput } from './input-health.js';
 const panel = document.querySelector('.mic-panel');
 const enable = panel.querySelector('[data-mic-enable]');
 const talk = panel.querySelector('[data-mic-talk]');
+const talkLabel = talk.querySelector('[data-mic-label]');
 const state = panel.querySelector('[data-mic-state]');
 const feedback = panel.querySelector('[data-mic-feedback]');
 const device = panel.querySelector('[data-mic-device]');
@@ -32,76 +33,76 @@ const devices = navigator.mediaDevices;
 const supported = Boolean(devices?.getUserMedia && window.AudioWorkletNode && window.AudioContext);
 const endpoint = transmitEndpoint('microphone');
 let available = false;
-let opening = false;
+let opening;
 let pendingInput;
 let generation = 0;
 let input;
-let hold;
+let selectedDevice = '';
+let session;
 
 function render() {
-  enable.disabled = !available || !supported || opening || Boolean(hold);
-  enable.textContent = input ? 'Disable microphone' : 'Enable microphone';
-  talk.disabled = !input || opening || !available || (input.muted && !hold);
-  talk.setAttribute('aria-pressed', String(Boolean(hold && !hold.ending)));
-  panel.toggleAttribute('data-talking', Boolean(hold?.ready && !hold.ending && !input?.muted));
-  state.textContent = input?.muted ? 'Muted' : hold && !hold.ending ? (hold.ready ? 'Talking' : 'Connecting…') :
+  const connecting = opening === 'talk' || (session && !session.ready);
+  const on = Boolean(session?.ready && !session.ending);
+  enable.disabled = !available || !supported || opening === 'talk' || Boolean(session);
+  enable.textContent = opening === 'setup' ? 'Cancel setup' : input ? 'Close input' : 'Set up input';
+  talk.disabled = !available || !supported || opening === 'setup' || session?.ending || (input?.muted && !session);
+  talkLabel.textContent = connecting ? 'Cancel' : on ? 'Mic On' : 'Mic Off';
+  talk.setAttribute('aria-label', connecting ? 'Cancel microphone connection' :
+    on ? 'Mic On, turn microphone off' : 'Mic Off, turn microphone on');
+  talk.setAttribute('aria-pressed', String(on));
+  panel.toggleAttribute('data-talking', on && !input?.muted);
+  state.textContent = session?.ending ? 'Off' : input?.muted ? 'Muted' : on ? 'On' : connecting ? 'Connecting…' :
     opening ? 'Opening…' : input ? 'Ready' : 'Off';
   inputs.hidden = !input;
-  device.disabled = Boolean(hold) || opening;
-}
-
-function release(message = '') {
-  if (!hold) return;
-  const previous = hold;
-  hold = null;
-  input.node.port.postMessage(null);
-  input.track.enabled = false;
-  monitor.muted = previous.monitorMuted;
-  level.value = 0;
-  clearTimeout(previous.timeout);
-  previous.abort.abort();
-  // keepalive also covers leaving the page while the button is held.
-  void fetch(endpoint, { method: 'DELETE', headers: { 'X-Talk-Id': previous.id }, keepalive: true }).catch(() => {});
-  if (typeof previous.trigger === 'number' && talk.hasPointerCapture(previous.trigger)) talk.releasePointerCapture(previous.trigger);
-  feedback.textContent = message;
-  render();
-}
-
-// Stop capture immediately, then deliver the final fraction of a word already captured.
-function finish() {
-  if (!hold || hold.ending) return;
-  if (input.muted) return release('Microphone muted.');
-  hold.ending = true;
-  input.track.enabled = false;
-  input.node.port.postMessage({ id: hold.id, finish: true });
-  monitor.muted = hold.monitorMuted;
-  level.value = 0;
-  clearTimeout(hold.timeout);
-  hold.timeout = setTimeout(() => release(), 650);
-  render();
-}
-
-function watchConnection(active) {
-  clearTimeout(active.timeout);
-  active.timeout = setTimeout(() => {
-    if (hold === active) release('Microphone connection timed out. Hold again to retry.');
-  }, 2200);
+  device.disabled = Boolean(session || opening);
 }
 
 function disable(message = '') {
   generation++;
   pendingInput?.abort();
   pendingInput = undefined;
-  release();
+  opening = null;
+  if (session) {
+    const previous = session;
+    session = null;
+    input.node.port.postMessage(null);
+    input.track.enabled = false;
+    monitor.muted = previous.monitorMuted;
+    clearTimeout(previous.timeout);
+    previous.abort.abort();
+    // keepalive also covers leaving the page with the microphone on.
+    void fetch(endpoint, { method: 'DELETE', headers: { 'X-Talk-Id': previous.id }, keepalive: true }).catch(() => {});
+  }
   if (input) {
     input.unwatch?.();
     input.stream.getTracks().forEach(track => track.stop());
     void input.context.close().catch(() => {});
+    input = null;
   }
-  input = null;
-  opening = false;
+  level.value = 0;
   feedback.textContent = message;
   render();
+}
+
+// Stop capture immediately, then deliver the final fraction of a word already captured.
+function finish() {
+  if (!session || session.ending) return;
+  if (!session.ready || input.muted) return disable();
+  session.ending = true;
+  input.track.enabled = false;
+  input.node.port.postMessage({ id: session.id, finish: true });
+  monitor.muted = session.monitorMuted;
+  level.value = 0;
+  clearTimeout(session.timeout);
+  session.timeout = setTimeout(() => disable(), 650);
+  render();
+}
+
+function watchConnection(active) {
+  clearTimeout(active.timeout);
+  active.timeout = setTimeout(() => {
+    if (session === active) disable('Microphone connection timed out. Switch the mic on to retry.');
+  }, 2200);
 }
 
 export function showMicrophoneAvailability({ microphoneAvailable: configured, state, transmitter }) {
@@ -114,7 +115,7 @@ export function showMicrophoneAvailability({ microphoneAvailable: configured, st
     disable(configured === false ? 'Microphone input requires a connected local transmitter.' :
       !onAir ? 'Start the broadcast to use the microphone.' : 'Open the studio over HTTPS or localhost in a browser with microphone support.');
   } else {
-    if (enable.disabled && !hold && !opening) feedback.textContent = '';
+    if (enable.disabled && !session && !opening) feedback.textContent = '';
     render();
   }
 }
@@ -130,16 +131,19 @@ async function loadDevices(selected) {
   device.value = selected.deviceId || '';
 }
 
-async function openInput(deviceId = '') {
+async function openInput(deviceId = '', mode = 'setup') {
   disable();
   const ticket = generation;
-  opening = true;
+  opening = mode;
   pendingInput = new AbortController();
   render();
   let stream, context;
   try {
     context = new AudioContext({ sampleRate: 48000 });
+    // A browser permission prompt can remain pending even after Cancel.
+    pendingInput.signal.addEventListener('abort', () => void context.close().catch(() => {}), { once: true });
     await context.resume();
+    if (ticket !== generation) return;
     await context.audioWorklet.addModule(new URL('./microphone-capture.js', import.meta.url));
     if (ticket !== generation) return;
     stream = await devices.getUserMedia({ audio: {
@@ -158,39 +162,41 @@ async function openInput(deviceId = '') {
     const gain = context.createGain();
     gain.gain.value = Number(volume.value) / 100;
     source.connect(gain).connect(node).connect(context.destination);
+    selectedDevice = deviceId;
     input = { track, stream, context, node, source, gain, deviceId };
     node.port.onmessage = ({ data }) => {
-      if (!hold || data.id !== hold.id || input?.muted) return;
-      if (!hold.ending) level.value = data.peak;
-      if (data.final) hold.final = true;
-      if (hold.queue.length >= 3) return release('Microphone connection fell behind. Hold again to retry.');
-      if (data.pcm.byteLength) hold.queue.push(data.pcm);
-      void sendFrames(hold);
+      if (!session || data.id !== session.id || input?.muted) return;
+      if (!session.ending) level.value = data.peak;
+      if (data.final) session.final = true;
+      if (session.queue.length >= 3) return disable('Microphone connection fell behind. Switch the mic on to retry.');
+      if (data.pcm.byteLength) session.queue.push(data.pcm);
+      void sendFrames(session);
     };
     input.unwatch = watchInput(track, muted => {
       if (input?.track !== track) return;
       input.muted = muted;
-      if (hold && !hold.ending) {
-        hold.queue.length = 0;
-        node.port.postMessage(muted ? null : hold.id);
+      if (session && !session.ending) {
+        session.queue.length = 0;
+        node.port.postMessage(muted ? null : session.id);
       }
       level.value = 0;
       feedback.textContent = muted ? 'Device muted. Waiting briefly for it to recover…' : '';
       render();
     }, reason => {
-      if (input?.track === track) disable('Microphone ' + reason + '. Enable it to retry.');
+      if (input?.track === track) disable('Microphone ' + reason + '. Check the input and try again.');
     });
-    node.onprocessorerror = () => { if (input?.node === node) disable('Microphone capture stopped. Enable it to retry.'); };
+    node.onprocessorerror = () => { if (input?.node === node) disable('Microphone capture stopped. Switch the mic on to retry.'); };
     void loadDevices(input).catch(() => {});
   } catch (error) {
     if (ticket === generation) feedback.textContent = error.name === 'NotAllowedError' ?
-      'Allow microphone access in your browser to use push-to-talk.' : stream?.getAudioTracks()[0]?.muted ?
+      'Allow microphone access in your browser to use the mic.' : stream?.getAudioTracks()[0]?.muted ?
         'Microphone muted. Check the device and try again.' : 'Could not open the microphone. Check your input device.';
   } finally {
     if (!input || input.stream !== stream) stream?.getTracks().forEach(track => track.stop());
-    if (context && context !== input?.context) void context.close().catch(() => {});
-    if (ticket === generation) { opening = false; pendingInput = undefined; render(); }
+    if (ticket === generation && context && context !== input?.context) void context.close().catch(() => {});
+    if (ticket === generation) { opening = null; pendingInput = undefined; render(); }
   }
+  if (ticket === generation && input && mode === 'talk') void start();
 }
 
 async function send(active, method, body) {
@@ -208,62 +214,52 @@ async function sendFrames(active) {
   if (!active.ready || active.sending) return;
   active.sending = true;
   try {
-    while (active === hold && active.queue.length) {
+    while (active === session && active.queue.length) {
       const frames = active.queue.splice(0, 2);
       await send(active, 'PUT', new Blob(frames));
-      if (hold === active && !active.ending) watchConnection(active);
+      if (session === active && !active.ending) watchConnection(active);
     }
-    if (hold === active && active.final) release();
+    if (session === active && active.final) disable();
   } catch (error) {
-    if (hold === active) release(error.message);
+    if (session === active) disable(error.message);
   } finally { active.sending = false; }
 }
 
-async function press(trigger) {
-  if (hold || talk.disabled || input.track.muted || input.track.readyState === 'ended') return;
-  const active = { id: crypto.randomUUID(), abort: new AbortController(), trigger, sequence: 0,
+async function start() {
+  if (session || talk.disabled || document.hidden || input.track.muted || input.track.readyState === 'ended') return;
+  const active = { id: crypto.randomUUID(), abort: new AbortController(), sequence: 0,
     monitorMuted: monitor.muted, ready: false, sending: false, queue: [] };
-  hold = active;
+  session = active;
   watchConnection(active);
   monitor.muted = true;
   input.track.enabled = true;
   input.node.port.postMessage(active.id);
-  if (typeof trigger === 'number') talk.setPointerCapture(trigger);
   feedback.textContent = '';
   render();
   try {
     await send(active, 'POST');
-    if (active !== hold) return;
+    if (active !== session) return;
     active.ready = true;
     render();
     void sendFrames(active);
   } catch (error) {
-    if (active === hold) release(error.message);
+    if (active === session) disable(error.message);
   }
 }
 
-enable.addEventListener('click', () => input ? disable() : void openInput());
+enable.addEventListener('click', () => input || opening ? disable() : void openInput());
 device.addEventListener('change', () => void openInput(device.value));
 devices?.addEventListener?.('devicechange', () => { if (input) void loadDevices(input).catch(() => {}); });
-talk.addEventListener('pointerdown', event => {
-  if (event.button !== 0 || !event.isPrimary) return;
-  event.preventDefault();
-  talk.focus({ preventScroll: true });
-  void press(event.pointerId);
-});
-talk.addEventListener('pointerup', event => { if (hold?.trigger === event.pointerId) finish(); });
-for (const name of ['pointercancel', 'lostpointercapture']) {
-  talk.addEventListener(name, event => { if (hold?.trigger === event.pointerId && !hold.ending) release(); });
-}
-talk.addEventListener('contextmenu', event => event.preventDefault());
+// Native click covers touch, pointer, keyboard and assistive technology.
 talk.addEventListener('keydown', event => {
-  if (!['Space','Enter'].includes(event.code)) return;
-  event.preventDefault();
-  if (!event.repeat) void press(event.code);
+  if (event.repeat && event.key === 'Enter') event.preventDefault();
 });
-talk.addEventListener('keyup', event => { if (hold?.trigger === event.code) { event.preventDefault(); finish(); } });
-talk.addEventListener('blur', () => release());
-window.addEventListener('blur', () => release());
+talk.addEventListener('click', () => {
+  if (opening === 'talk') return disable();
+  if (session) return finish();
+  if (input) void start();
+  else void openInput(selectedDevice, 'talk');
+});
 window.addEventListener('pagehide', () => disable());
 window.addEventListener('l8nite:session-expired', () => { available = false; disable(); });
 window.addEventListener('hashchange', () => { if (location.hash && location.hash !== '#transmit') disable(); });

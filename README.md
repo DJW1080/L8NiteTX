@@ -6,7 +6,7 @@ L8Nite TX is a self-hosted internet radio station. It gives listeners a live web
 
 - **Listen live** on a phone or computer, see what’s playing, and browse the published schedule and recent tracks.
 - **Run a station** from the Transmit dashboard. Upload music, create playlists, schedule shows, and monitor the live programme and listener activity.
-- **Go on air** with browser push-to-talk or connect a live DJ source that takes over from the music rotation.
+- **Go on air** with a browser microphone or connect a live DJ source that takes over from the music rotation.
 
 ## How it works
 
@@ -159,9 +159,11 @@ For the third unlock, sign out, choose **L8Nite** in the theme menu and sign in 
 
 The equaliser starts flat. Pick a preset or adjust the ten bands from −12 to +12 dB. Boosting a band also lowers the overall gain to make room for the boost. Switch the equaliser off to compare the original sound, or use **Reset** to return all bands to zero. The browser saves the settings locally. They affect only your playback. The station feed, studio monitor and broadcast spectrum stay unchanged.
 
-After sign-in, **Transmit** shows the live programme and **Current listeners** alongside the audio format and uptime. The count updates about every five seconds and counts active live playback sessions, matching **Stats**. The header’s colour swatch opens the theme picker. Choose Cyan (default), Ultraviolet, Amber Terminal, Phosphor, Neon After Dark, Daylight or Classic. Classic uses the original slate-grey console and sky-blue controls. The player, sign-in screen and studio share the choice in this browser. The **On-air level** fader adjusts the master signal for the live broadcast after you choose **Apply to broadcast**. The saved level survives a transmitter restart. **Monitor volume** affects your device immediately. Choose the monitor speaker when the browser supports audio output selection, or use the system sound settings. You can change studio pages while monitoring or uploading.
+After sign-in, **Transmit** shows the live programme and **Current listeners** alongside the audio format and uptime. The count updates about every five seconds and counts active live playback sessions, matching **Stats**. The sun icon in the Transmit header opens the theme picker. Choose Cyan (default), Ultraviolet, Amber Terminal, Phosphor, Neon After Dark, Daylight or Classic. Classic uses the original slate-grey console and sky-blue controls. The player, sign-in screen and studio share the choice in this browser. The **On-air level** fader adjusts the master signal for the live broadcast after you choose **Apply to broadcast**. The saved level survives a transmitter restart. **Monitor volume** affects your device immediately. Choose the monitor speaker when the browser supports audio output selection, or use the system sound settings. You can change studio pages while monitoring or uploading.
 
-On **Transmit**, choose **Enable microphone** and grant the browser access. Set **Microphone volume** from 0% (mute) to 100% (original input level). The setting is saved on this device, and the input meter follows that level. Select your input, then press and hold **Hold to talk** with a mouse, touch, or the focused button’s Space or Enter key. The microphone joins the programme before the master fader. Music lowers while you talk and returns on release. The stream monitor mutes locally during speech. Leaving the studio or losing the connection releases the talk input. The public stream and Station sync carry the same mix with their usual playback delays. Microphone capture needs HTTPS or localhost and a connected transmitter.
+On **Transmit**, the mic button shows its current state. Click **Mic Off** to go on air and allow microphone access if prompted. The button turns red and reads **Mic On**. Click it again to stop. You can also use Space or Enter when the button is focused. Music lowers and the local monitor mutes while the mic is on. Switching pages, hiding the tab, signing out or losing the mic connection switches it off. The microphone starts off each time you open Transmit.
+
+To choose a microphone before going on air, expand **Mic input**, click **Set up input** and select the device. The microphone fader adjusts the input from 0% (mute) to 100% (original input level) before the master fader. The volume is saved on this device. Capture requires HTTPS or localhost and a connected transmitter. The listener hears the mix after the usual playback delay.
 
 
 1. On the **Library** page, upload MP3, M4A, or FLAC files up to 150 MiB each. M4A uploads can contain AAC or Apple Lossless (ALAC) audio. Use audio you have permission to broadcast. Embedded artist and title tags populate Now Playing. The player and transmit dashboard use the track's embedded album cover. The public player shows the moonlit tower when a library track has no artwork.
@@ -336,9 +338,9 @@ Configure an Icecast-compatible encoder to send MP3 to host `127.0.0.1`, port `8
 
 ### Broadcast from a PC line input
 
-Under **Transmit → Signal routing → Programme source**, set **Live source** to **Vinyl**, **Tape**, **CD**, **AUX** or **Other (line-in)**. The station remembers the selection and defaults to Vinyl. You can change it while broadcasting without switching recording devices or interrupting the audio.
+On **Transmit**, use the five picture buttons under **Live source** to select **Vinyl**, **Tape**, **CD**, **AUX** or **Line-in**. The station remembers the selection and defaults to Vinyl. You can change it while broadcasting without switching recording devices or interrupting the audio.
 
-While the studio feed is on air, listeners see the selected source label and picture. The title reads **Live from the studio** unless the encoder supplies a track title. This also applies to desktop encoders and live DJs using the same studio input. When the playlist resumes, the player returns to normal track information. Push-to-talk alone leaves the display unchanged.
+While the studio feed is on air, listeners see the selected source label and picture. The title reads **Live from the studio** unless the encoder supplies a track title. This also applies to desktop encoders and live DJs using the same studio input. When the playlist resumes, the player returns to normal track information. Turning on the microphone alone leaves the display unchanged.
 
 To send audio from your browser, sign in as an operator on the PC connected to your audio equipment. Click **Find inputs** and allow recording-device access. Choose the line-in or USB device and click **Broadcast selected input**. To change devices, choose another input and click **Switch input**. **Release PC input** hands the programme back to the station. The browser sends stereo audio through the authenticated studio connection. Keep the tab open while using it. Disconnect any external studio encoder before taking over.
 

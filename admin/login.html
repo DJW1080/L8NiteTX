@@ -10,6 +10,7 @@
   <link rel="stylesheet" href="/assets/theme.css?v=neon-library">
   <link rel="stylesheet" href="/assets/transmit.css?v=neon-library">
   <link rel="stylesheet" href="/assets/studio-console.css?v=neon-library">
+  <link rel="stylesheet" href="/assets/studio-mixer.css?v=console">
   <script src="/assets/theme.js?v=neon-library"></script>
   <script type="module" src="/assets/studio-pages.js"></script>
 </head>
@@ -30,7 +31,7 @@
 
   <main class="sign-in-shell" aria-labelledby="sign-in-title">
     <div class="sign-in-content">
-      <h1 id="sign-in-title">Login</h1>
+      <h1 id="sign-in-title">Studio login</h1>
       <form class="sign-in-form" method="post" action="/transmit/login">
         <input type="hidden" name="theme">
         <label for="username">Username</label>
@@ -43,7 +44,7 @@
         </button>
       </form>
     </div>
-    <div class="sign-in-art" aria-hidden="true"></div>
+    <img class="sign-in-art" src="/assets/moonlit-tower.webp" width="360" height="360" alt="">
   </main>
 </body>
 </html>

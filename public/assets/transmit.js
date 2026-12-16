@@ -1,6 +1,7 @@
 import { startBroadcastSync } from './broadcast-sync.js?v=mobile-sync-9';
 import { showPCSourceStatus } from './pc-source.js?v=studio-guard';
-import { showMicrophoneAvailability } from './microphone.js?v=studio-guard';
+import { showMicrophoneAvailability } from './microphone.js?v=desk';
+import { mountStudioMeters } from './studio-meters.js?v=desk';
 import { studioCommand } from './studio-commands.js';
 import { showMaster } from './studio-output.js?v=studio-guard';
 import { mountListenerSpectrum } from './listener-spectrum.js?v=retained-peaks';
@@ -16,7 +17,6 @@ const stateDetail = document.querySelector('[data-broadcast-detail]');
 const trackLabel = document.querySelector('[data-track]');
 const artistLabel = document.querySelector('[data-artist]');
 const sourcePicker = document.querySelector('[data-studio-source]');
-const sourcePreview = document.querySelector('[data-source-preview]');
 const sourceFeedback = document.querySelector('[data-source-feedback]');
 const operator = document.documentElement.dataset.studioRole === 'admin';
 const showArtwork = mountTrackArtwork(document.querySelector('[data-track-artwork]'));
@@ -35,6 +35,16 @@ const monitorButton = document.querySelector('[data-monitor]');
 const monitorLabel = document.querySelector('[data-monitor-label]');
 const monitorFeedback = document.querySelector('[data-monitor-feedback]');
 const audio = document.querySelector('[data-monitor-audio]');
+const meters = mountStudioMeters();
+const studioDate = document.querySelector('[data-studio-date]');
+const dateFormat = new Intl.DateTimeFormat('en-AU', { dateStyle: 'full', timeZone: 'Australia/Melbourne' });
+for (const scale of document.querySelectorAll('.meter-scale')) {
+  for (let db = 0; db >= -60; db -= 6) {
+    const mark = document.createElement('span');
+    mark.textContent = String(db).replace('-', '−');
+    scale.append(mark);
+  }
+}
 
 const signalLabels = new Map([
   ['on-air', 'On air'],
@@ -73,6 +83,7 @@ function updateControlButtons() {
   broadcastButton.toggleAttribute('data-enabled', enabled);
   broadcastLabel.textContent = broadcastRequest.pending ? 'Check broadcast status' : enabled ? 'Stop broadcast' : 'Start broadcast';
   skipButton.disabled = workingControl || (!skipRequest.pending && (!enabled || !onAir || source !== 'rotation'));
+  skipButton.hidden = !skipRequest.pending && source !== 'rotation';
   skipButton.querySelector('span').textContent = skipRequest.pending ? 'Check skip status' : 'Skip track';
 }
 
@@ -86,6 +97,7 @@ function updateMonitorButton() {
 
 function stopMonitor(message = '') {
   attempt += 1;
+  meters.stop();
   liveMonitor?.stop();
   liveMonitor = undefined;
   monitorState = 'idle';
@@ -166,24 +178,35 @@ function syncTrackArtwork(artworkUrl, album, studio) {
   else showArtwork(path, albumName ? `Cover art for ${albumName}` : 'Album cover');
 }
 
-for (const [id, { label }] of studioSources) {
-  sourcePicker.add(new Option(id === 'other' ? 'Other (line-in)' : label, id));
+for (const [id, { label, cover }] of studioSources) {
+  const key = document.createElement('button');
+  key.type = 'button';
+  key.value = id;
+  key.disabled = true;
+  key.setAttribute('aria-pressed', 'false');
+  key.title = 'Show ' + label + ' to listeners during live input';
+  const picture = new Image(88, 88);
+  picture.alt = '';
+  picture.src = cover;
+  key.append(picture, label);
+  key.addEventListener('click', () => selectStudioSource(id));
+  sourcePicker.append(key);
 }
 
 function showStudioSource(value) {
-  const choice = studioSources.get(value);
-  if (!choice) return;
+  if (!studioSources.has(value)) return;
   if (savedSource !== value) sourceFeedback.textContent = '';
-  savedSource = sourcePicker.value = value;
-  sourcePicker.disabled = !operator;
-  if (sourcePreview.getAttribute('src') !== choice.cover) sourcePreview.src = choice.cover;
-  sourcePreview.hidden = false;
+  savedSource = value;
+  for (const key of sourcePicker.children) {
+    key.disabled = !operator;
+    key.setAttribute('aria-pressed', String(key.value === value));
+  }
 }
 
-sourcePicker.addEventListener('change', async () => {
-  if (sourcePicker.disabled) return;
-  const studioSource = sourcePicker.value;
-  savingSource = sourcePicker.disabled = true;
+async function selectStudioSource(studioSource) {
+  if (!operator || savingSource || !savedSource || studioSource === savedSource) return;
+  savingSource = true;
+  sourcePicker.setAttribute('aria-busy', 'true');
   sourceFeedback.textContent = 'Saving…';
   try {
     // Finish any earlier status read before saving to avoid restoring a stale choice.
@@ -199,9 +222,10 @@ sourcePicker.addEventListener('change', async () => {
     sourceFeedback.textContent = error.message;
   } finally {
     savingSource = false;
+    sourcePicker.removeAttribute('aria-busy');
     void refreshStatus();
   }
-});
+}
 
 const warning = document.querySelector('[data-session-warning]');
 const remaining = document.querySelector('[data-session-remaining]');
@@ -253,11 +277,11 @@ function renderStatus(status, transitMs = 0, requestedAt) {
   let detail = '';
   if (transmitter === 'unavailable') detail = 'Automation unavailable on this host.';
   else if (state === 'unavailable') detail = 'Cannot reach Icecast.';
-  else if (onAir && source === 'studio') detail = 'Live encoder';
   else if (!onAir && transmitter === 'enabled') detail = 'Waiting for music or a live encoder.';
   stateDetail.textContent = detail;
 
   const studio = onAir && source === 'studio' ? studioSources.get(savedSource) : null;
+  trackLabel.closest('.broadcast-track').toggleAttribute('data-live-input', Boolean(studio));
   trackLabel.textContent = status.title || (studio ? studioTitle : '—');
   artistLabel.textContent = status.artist || studio?.label || '';
   syncTrackArtwork(status.artworkUrl, status.album, studio);
@@ -349,6 +373,7 @@ monitorButton.addEventListener('click', () => {
     const context = new AudioEngine({ latencyHint: 'interactive' });
     const output = context.createMediaStreamDestination();
     audio.srcObject = output.stream;
+    meters.start(context, output.stream);
     liveMonitor = startBroadcastSync(context, new URL('../transmit/monitor', import.meta.url), 1, 0, playing => {
       if (attempt !== currentAttempt) return;
       monitorState = playing ? 'playing' : 'loading';
@@ -377,6 +402,11 @@ document.addEventListener('visibilitychange', () => {
 });
 broadcastButton.addEventListener('click', () => runControl(transmitter === 'enabled' ? 'stop' : 'start'));
 skipButton.addEventListener('click', () => runControl('skip'));
+function updateDate() {
+  studioDate.textContent = dateFormat.format(new Date()) + ' · Melbourne';
+}
+updateDate();
+setInterval(updateDate, 30000);
 setInterval(() => {
   renderTrackTime();
   renderUptime();

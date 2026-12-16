@@ -150,6 +150,14 @@ test('Transmit meters follow the monitored stereo samples and clear when monitor
   const status = page.locator('[data-spectrum-status]');
   await page.waitForFunction(() => !document.querySelector('[data-monitor]').disabled);
   assert.equal(await status.textContent(), 'Standby');
+  // The mic strip reflects the capture worklet's peak independently of monitoring.
+  await page.evaluate(() => { document.querySelector('[data-mic-level]').value = 0.001; });
+  assert.equal(await page.locator('[data-studio-meter="mic"]').evaluate(strip =>
+    strip.style.getPropertyValue('--level')), '0%');
+  await page.evaluate(() => { document.querySelector('[data-mic-level]').value = 0.1; });
+  assert.equal(await page.locator('[data-studio-meter="mic"]').evaluate(strip =>
+    strip.style.getPropertyValue('--level')), '67%');
+  await page.evaluate(() => { document.querySelector('[data-mic-level]').value = 0; });
   assert.equal(spectrumRequests, 0);
   const firstBlock = page.waitForResponse(r => r.url().includes('.flac'));
   await button.click();
@@ -161,9 +169,15 @@ test('Transmit meters follow the monitored stereo samples and clear when monitor
 
   sendAudio = true;
   await button.click();
+  // The same half-scale tone must reach only the active programme channel.
+  // A 0.5 peak is −6 dBFS (90% of the strip). Local volume only affects monitor.
+  await page.evaluate(() => { document.querySelector('[data-monitor-audio]').volume = 0.5; });
   for (const channel of [0, 1, 0]) {
     await page.waitForFunction(channel => {
       const paths = [...document.querySelectorAll('[data-spectrum-bars]')];
+      const level = name => document.querySelector(`[data-studio-meter="${name}"]`).style.getPropertyValue('--level');
+      if (level(channel ? 'right' : 'left') !== '90%' || level(channel ? 'left' : 'right') !== '0%' ||
+          level('monitor') !== '80%') return false;
       return window.monitorSources.some(({ source, when, offset }) => {
         const seconds = offset + (source.context.currentTime - when) * source.playbackRate.value;
         // Compare in the middle of each channel's pulse, away from the transition.
@@ -178,16 +192,20 @@ test('Transmit meters follow the monitored stereo samples and clear when monitor
   assert.ok(spectrumRequests > 0);
   await page.evaluate(() => { document.querySelector('[data-monitor-audio]').muted = true; });
   await page.waitForFunction(() => document.querySelector('[data-spectrum-status]').textContent === 'Standby');
+  await page.waitForFunction(() =>
+    document.querySelector('[data-studio-meter="monitor"]').style.getPropertyValue('--level') === '0%');
   await page.evaluate(() => { document.querySelector('[data-monitor-audio]').muted = false; });
   await page.waitForFunction(() => document.querySelector('[data-spectrum-status]').textContent === 'Live');
   await button.click();
   await page.evaluate(async () => { await (await import('/assets/transmit.js')).refreshStatus(); });
   assert.equal(await status.textContent(), 'Standby');
   assert.equal(await page.locator('[data-spectrum-bars][d]').count(), 0);
+  assert.ok(await page.locator('[data-studio-meter]').evaluateAll(strips =>
+    strips.every(strip => strip.style.getPropertyValue('--level') === '0%')));
   assert.equal(liveEventRequests, 0);
 });
 
-test('a live microphone keeps sending frames across a failed status poll and ends on release, revocation or off-air', options, async t => {
+test('a latched microphone survives key release, focus changes and a failed poll until switched off, revoked or off-air', options, async t => {
   const dashboard = await readFile(new URL('../admin/dashboard.html', import.meta.url), 'utf8');
   const html = dashboard.replace(/<link\b[^>]+>|<script\b[^>]*><\/script>/g, '') +
     '<script type="module" src="/assets/transmit.js"></script>';
@@ -214,19 +232,25 @@ test('a live microphone keeps sending frames across a failed status poll and end
     return response.writeHead(204).end();
   }, true);
   await page.goto(new URL('/transmit', page.url()).href);
-  await page.locator('[data-mic-enable]').click();
-  await page.waitForFunction(() => document.querySelector('[data-mic-state]').textContent === 'Ready', null, { timeout: 8000 })
-    .catch(async error => { t.diagnostic(await page.locator('[data-mic-feedback]').textContent()); throw error; });
+  page.setDefaultTimeout(8000);
   const talk = page.locator('[data-mic-talk]');
-  await talk.focus();
-  const press = async () => {
+  const label = talk.locator('[data-mic-label]');
+  const muted = () => page.locator('[data-monitor-audio]').evaluate(el => el.muted);
+  const turnOn = async key => {
+    await page.waitForSelector('[data-mic-talk]:enabled');
     const first = page.waitForResponse(response => response.request().method() === 'PUT');
-    await page.keyboard.down('Space');
+    if (key) await talk.press(key);
+    else await talk.click();
     await first;
+    assert.equal(await label.textContent(), 'Mic On');
+    assert.equal(await muted(), true);
     return [...frames.keys()].at(-1);
   };
   const poll = () => page.evaluate(async () => { const { refreshStatus } = await import('/assets/transmit.js'); await refreshStatus(); });
-  const first = await press();
+  assert.equal(await label.textContent(), 'Mic Off');
+  const first = await turnOn('Space');
+  await page.locator('[data-mic-volume]').focus();
+  await page.evaluate(() => window.dispatchEvent(new Event('blur')));
   state = 'error';
   await poll();
   const before = frames.get(first);
@@ -234,12 +258,14 @@ test('a live microphone keeps sending frames across a failed status poll and end
   assert.ok(frames.get(first) > before);
   assert.equal(await talk.getAttribute('aria-pressed'), 'true');
   const release = page.waitForRequest(request => request.method() === 'DELETE');
-  await page.keyboard.up('Space');
+  await talk.click();
   await release;
   assert.equal(await talk.getAttribute('aria-pressed'), 'false');
+  assert.equal(await label.textContent(), 'Mic Off');
+  assert.equal(await muted(), false);
   state = 'on-air';
   await poll();
-  const second = await press();
+  const second = await turnOn();
   state = 'off-air';
   const stopped = page.waitForResponse(response => response.request().method() === 'DELETE');
   await poll();
@@ -247,13 +273,9 @@ test('a live microphone keeps sending frames across a failed status poll and end
   assert.ok(ended.includes(second));
   assert.equal(await talk.isDisabled(), true);
   assert.equal(await page.locator('[data-mic-state]').textContent(), 'Off');
-  await page.keyboard.up('Space');
   state = 'on-air';
   await poll();
-  await page.locator('[data-mic-enable]').click();
-  await page.waitForFunction(() => document.querySelector('[data-mic-state]').textContent === 'Ready');
-  await talk.focus();
-  const third = await press();
+  const third = await turnOn('Enter');
   revoked = true;
   await page.getByText('Sign in', { exact: true }).waitFor();
   await delay(500); // More than three capture intervals after the rejected frame.
@@ -406,12 +428,13 @@ test('AUX confirms handover after the first PCM acknowledgement and handles devi
   await unplugged;
   await waitText('[data-pc-feedback]', 'disconnected');
 
+  await page.locator('.mic-setup summary').click();
   await page.locator('[data-mic-enable]').click();
   await waitText('[data-mic-state]', 'Ready');
+  assert.ok(!requests.includes('microphone POST'), 'configuring the microphone must not put it on air');
   const talk = page.locator('[data-mic-talk]');
-  await talk.focus();
   const spoken = waitMethod('PUT');
-  await page.keyboard.down('Space');
+  await talk.click();
   await spoken;
   await page.evaluate(() => muteInput(3, true));
   await waitText('[data-mic-state]', 'Muted');
@@ -422,7 +445,6 @@ test('AUX confirms handover after the first PCM acknowledgement and handles devi
   await page.evaluate(() => muteInput(3, true));
   await stopped;
   await waitText('[data-mic-state]', 'Off');
-  await page.keyboard.up('Space');
   assert.equal(await page.evaluate(() => document.querySelector('[data-monitor-audio]').muted), false);
 });
 
@@ -512,6 +534,43 @@ async function sessionFixture(t) {
   return { session, page, url: new URL('/transmit', page.url()).href };
 }
 
+test('a cancelled mic permission request cannot go live and leaving Transmit releases an active mic', options, async t => {
+  const { session, page, url } = await sessionFixture(t);
+  await page.goto(url + '#transmit');
+  await simulateDevices(page);
+  const talk = page.locator('[data-mic-talk]');
+  const starts = [];
+  page.on('request', req => {
+    if (req.url().endsWith('/microphone') && req.method() === 'POST') starts.push(req);
+  });
+  await page.evaluate(() => {
+    const devices = navigator.mediaDevices;
+    const open = devices.getUserMedia;
+    devices.getUserMedia = () => new Promise(resolve => {
+      window.allowMic = () => resolve(open());
+      devices.getUserMedia = open;
+    });
+  });
+  await talk.click();
+  await page.waitForFunction(() => Boolean(window.allowMic));
+  assert.equal(await talk.locator('[data-mic-label]').textContent(), 'Cancel');
+  await talk.click();
+  await page.evaluate(() => window.allowMic());
+  await page.waitForFunction(() => tracks[0]?.readyState === 'ended');
+  assert.equal(starts.length, 0);
+  assert.equal(await talk.getAttribute('aria-pressed'), 'false');
+  const firstFrame = page.waitForResponse(res => res.url().endsWith('/microphone') && res.request().method() === 'PUT');
+  await talk.click();
+  await firstFrame;
+  assert.equal(starts.length, 1);
+  const released = page.waitForResponse(res => res.url().endsWith('/microphone') && res.request().method() === 'DELETE');
+  await page.evaluate(() => { location.hash = '#library'; });
+  await released;
+  assert.equal(await page.evaluate(() => tracks[1].readyState), 'ended');
+  assert.equal(await talk.getAttribute('aria-pressed'), 'false');
+  assert.deepEqual(session.releases, ['/transmit/microphone']);
+});
+
 test('studio source saves independently of PC input and restores the last choice on failure', options, async t => {
   const { session, page, url } = await sessionFixture(t);
   session.status = { studioSource: 'vinyl', lineInAvailable: false, transmitter: 'disabled', state: 'off-air' };
@@ -528,19 +587,22 @@ test('studio source saves independently of PC input and restores the last choice
     return route.fulfill({ json: data });
   });
   await page.goto(url);
-  const picker = page.locator('[data-studio-source]');
-  assert.ok(await picker.isDisabled());
+  const keys = page.locator('[data-studio-source] button');
+  await keys.first().waitFor();
+  assert.ok(await keys.first().isDisabled());
   releaseStatus();
   const selected = value => page.waitForFunction(expected => {
-    const el = document.querySelector('[data-studio-source]');
-    return !el.disabled && el.value === expected;
+    const panel = document.querySelector('[data-studio-source]');
+    const selected = panel.querySelectorAll('button[aria-pressed="true"]');
+    return !panel.hasAttribute('aria-busy') && selected.length === 1 &&
+      !selected[0].disabled && selected[0].value === expected;
   }, value);
   await selected('vinyl');
   assert.ok(await page.locator('[data-pc-detect]').isDisabled());
-  const choices = await picker.evaluate(el => [...el.options].map(option => option.value).sort());
-  assert.deepEqual(choices, ['aux', 'cd', 'other', 'tape', 'vinyl']);
+  assert.deepEqual(await keys.allTextContents(), ['Vinyl', 'Tape', 'CD', 'AUX', 'Line-in']);
+  assert.equal(await keys.locator('img').count(), 5);
   const saved = page.waitForResponse('**/transmit/studio-source');
-  await picker.selectOption('tape');
+  await page.getByRole('button', { name: 'Tape', exact: true }).click();
   await saved;
   await selected('tape');
 
@@ -554,8 +616,9 @@ test('studio source saves independently of PC input and restores the last choice
   const started = nextFrame();
   await page.locator('[data-pc-take]').click();
   await started;
-  await picker.selectOption('cd');
+  await page.getByRole('button', { name: 'CD', exact: true }).click();
   await selected('tape');
+  assert.equal(await page.locator('[data-source-feedback]').textContent(), 'Save failed');
   await nextFrame();
   assert.deepEqual(saves, [['PUT', { studioSource: 'tape' }], ['PUT', { studioSource: 'cd' }]]);
   assert.deepEqual(session.releases, []);
@@ -574,11 +637,8 @@ for (const hash of ['', '#transmit', '#library']) {
     const aux = active('/line-in');
     await page.locator('[data-pc-take]').click();
     await aux;
-    await page.locator('[data-mic-enable]').click();
-    await page.waitForFunction(() => document.querySelector('[data-mic-state]').textContent === 'Ready');
-    await page.locator('[data-mic-talk]').focus();
     const mic = active('/microphone');
-    await page.keyboard.down('Space');
+    await page.locator('[data-mic-talk]').click();
     await mic;
     assert.deepEqual(await page.evaluate(() => window.tracks.map(t => t.readyState)), ['live', 'live']);
     await page.evaluate(async () => {
@@ -592,7 +652,6 @@ for (const hash of ['', '#transmit', '#library']) {
       void Promise.allSettled([1, 2, 3].map(n => transmitRequest('expired-' + n)));
     });
     await page.getByRole('heading', { name: 'Login' }).waitFor();
-    await page.keyboard.up('Space');
     await delay(250);
     assert.equal(session.documents, 2);
     assert.equal(session.pending.length, 3);

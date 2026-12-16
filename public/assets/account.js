@@ -1,5 +1,5 @@
 import { transmitRequest } from './transmit-api.js?v=studio-guard';
-import { withStatusPaused } from './transmit.js?v=studio-source';
+import { withStatusPaused } from './transmit.js?v=desk';
 
 const openButton = document.querySelector('[data-open-password]');
 const dialog = document.querySelector('[data-password-dialog]');
