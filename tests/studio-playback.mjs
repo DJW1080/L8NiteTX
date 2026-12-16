@@ -534,6 +534,88 @@ async function sessionFixture(t) {
   return { session, page, url: new URL('/transmit', page.url()).href };
 }
 
+test('a delayed status cannot undo a confirmed master level or hide a newer operator change', options, async t => {
+  const { session, page, url } = await sessionFixture(t);
+  session.status.masterLevel = 80;
+  await page.route('**/transmit/control', route => {
+    const command = route.request().postDataJSON();
+    session.status.masterLevel = command.level;
+    return route.fulfill({ json: { operationId: command.operationId, state: 'confirmed',
+      masterLevel: command.level, message: 'On-air level set to ' + command.level + '%.' } });
+  });
+  await page.goto(url);
+  const fader = page.locator('[data-master-level]');
+  const apply = page.locator('[data-master-apply]');
+  const refresh = page.locator('[data-refresh]');
+  const feedback = page.locator('[data-master-feedback]');
+  await page.waitForFunction(() => document.querySelector('[data-master-value]').textContent === '80%');
+  const captured = Promise.withResolvers(), held = Promise.withResolvers();
+  await page.route('**/transmit/status', async route => {
+    const response = await route.fetch();
+    captured.resolve();
+    await held.promise;
+    await route.fulfill({ response });
+  }, { times: 1 });
+  await refresh.click();
+  await captured.promise;
+  await fader.fill('35');
+  await apply.click();
+  await feedback.getByText('On-air level set to 35%.').waitFor();
+  held.resolve();
+  await page.waitForSelector('[data-refresh]:enabled');
+  assert.equal(await fader.inputValue(), '35');
+  assert.equal(await apply.isDisabled(), true);
+  session.status.masterLevel = 61;
+  await refresh.click();
+  await page.waitForFunction(() => document.querySelector('[data-master-value]').textContent === '61%');
+  assert.equal(await feedback.textContent(), '', 'an old confirmation should not contradict the new value');
+});
+
+test('mic setup stays private and the focused toggle waits for a delayed release before restarting', options, async t => {
+  const { page, url } = await sessionFixture(t);
+  const held = Promise.withResolvers();
+  let starts = 0;
+  await page.route('**/transmit/microphone', async route => {
+    const method = route.request().method();
+    if (method === 'POST') starts++;
+    if (method === 'DELETE') await held.promise;
+    await route.continue();
+  });
+  await page.goto(url);
+  await simulateDevices(page);
+  await page.locator('.mic-setup summary').click();
+  await page.locator('[data-mic-enable]').click();
+  await page.waitForFunction(() => document.querySelector('[data-mic-state]').textContent === 'Ready');
+  assert.equal(await page.evaluate(() => tracks[0].enabled), false);
+  assert.equal(await page.getByLabel('On-air mic level').isVisible(), true);
+  assert.equal(starts, 0);
+  const talk = page.locator('[data-mic-talk]');
+  await talk.focus();
+  const toggleOn = async () => {
+    const frames = page.waitForResponse(r => r.url().endsWith('/microphone') && r.request().method() === 'PUT');
+    await page.keyboard.press('Space');
+    await frames;
+    assert.equal(await talk.getAttribute('aria-pressed'), 'true');
+  };
+  await toggleOn();
+  const release = page.waitForRequest(r => r.method() === 'DELETE');
+  await page.keyboard.press('Space');
+  await release;
+  assert.equal(await page.evaluate(() => tracks[0].readyState), 'ended');
+  assert.equal(await talk.getAttribute('aria-pressed'), 'false');
+  assert.equal(await talk.isDisabled(), true);
+  assert.equal(await talk.evaluate(el => el === document.activeElement), true);
+  await page.keyboard.press('Space');
+  assert.equal(starts, 1);
+  held.resolve();
+  await page.waitForFunction(() => document.querySelector('[data-mic-state]').textContent === 'Off');
+  await toggleOn();
+  assert.equal(starts, 2);
+  const released = page.waitForResponse(r => r.request().method() === 'DELETE');
+  await page.keyboard.press('Space');
+  await released;
+});
+
 test('a cancelled mic permission request cannot go live and leaving Transmit releases an active mic', options, async t => {
   const { session, page, url } = await sessionFixture(t);
   await page.goto(url + '#transmit');
@@ -569,6 +651,35 @@ test('a cancelled mic permission request cannot go live and leaving Transmit rel
   assert.equal(await page.evaluate(() => tracks[1].readyState), 'ended');
   assert.equal(await talk.getAttribute('aria-pressed'), 'false');
   assert.deepEqual(session.releases, ['/transmit/microphone']);
+});
+
+test('the latest live source choice wins during a slow save and the studio names the input once', options, async t => {
+  const { session, page, url } = await sessionFixture(t);
+  session.status.studioSource = 'other';
+  const saves = [];
+  const held = Promise.withResolvers();
+  await page.route('**/transmit/studio-source', async route => {
+    const data = route.request().postDataJSON();
+    saves.push(data.studioSource);
+    await held.promise;
+    session.status.studioSource = data.studioSource;
+    await route.fulfill({ json: data });
+  });
+  await page.goto(url);
+  await page.addStyleTag({ content: await readFile(new URL('studio-mixer.css', assets), 'utf8') });
+  const artist = page.locator('[data-artist]');
+  await page.waitForFunction(() => document.querySelector('[data-artist]').textContent === 'Line-in');
+  const firstSave = page.waitForRequest('**/transmit/studio-source');
+  await page.locator('[data-studio-source] [value="vinyl"]').click();
+  await firstSave;
+  await page.locator('[data-studio-source] [value="cd"]').click();
+  await page.locator('[data-studio-source] [value="tape"]').click();
+  held.resolve();
+  await page.waitForFunction(() => !document.querySelector('[data-studio-source]').hasAttribute('aria-busy'));
+  assert.deepEqual(saves, ['vinyl', 'tape']);
+  assert.match(await page.locator('[data-source-feedback]').textContent(), /Tape/);
+  await page.waitForFunction(() => document.querySelector('[data-artist]').textContent === 'Tape');
+  assert.equal(await artist.evaluate(el => getComputedStyle(el, '::after').content), 'none');
 });
 
 test('studio source saves independently of PC input and restores the last choice on failure', options, async t => {

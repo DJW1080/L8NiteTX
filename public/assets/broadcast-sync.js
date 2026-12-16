@@ -40,6 +40,8 @@ export function planBlock(context, dueMs, nowMs, previousEnd, duration) {
 }
 
 const programmeRate = 44100;
+const maxDownloads = 5;
+const blockAttempts = 4;
 
 // The studio marks transitions in sample frames, including transitions inside a block.
 export function trackAtSample(tracks, sample) {
@@ -75,6 +77,8 @@ export function startBroadcastSync(context, url, volume, trimMs, report, fail, o
   let confirmDelivery;
   let reportedPlaying = false;
   let stalledAt = 'station clock';
+  let consecutiveFailures = 0;
+  let probeAt = 0;
   const blocks = new Map();
   const sources = new Set();
   let tracks;
@@ -86,6 +90,7 @@ export function startBroadcastSync(context, url, volume, trimMs, report, fail, o
     blocks.clear();
     manifest = undefined;
     confirmDelivery = true;
+    consecutiveFailures = probeAt = 0;
     for (const source of sources) {
       source.onended = null;
       source.stop();
@@ -135,9 +140,9 @@ export function startBroadcastSync(context, url, volume, trimMs, report, fail, o
     return current;
   }
 
-  async function download(seq, confirm) {
+  async function download(seq, confirm, attempt) {
     const request = new AbortController();
-    const block = { request, confirm };
+    const block = { request, confirm, attempt };
     blocks.set(seq, block);
     const timeout = setTimeout(() => request.abort(), options.blockTimeout ?? 1800);
     let stage = 'audio download';
@@ -148,7 +153,8 @@ export function startBroadcastSync(context, url, volume, trimMs, report, fail, o
       if (!chunk.ok) throw new Error('Audio block unavailable');
       const bytes = await chunk.arrayBuffer();
       clearTimeout(timeout);
-      if (blocks.get(seq) !== block || request.signal.aborted) return;
+      if (blocks.get(seq) !== block) return;
+      if (request.signal.aborted) throw new Error('Audio download timed out');
       stage = 'FLAC decoding';
       const decoded = options.decode ? await options.decode(bytes) : await context.decodeAudioData(bytes);
       if (blocks.get(seq) !== block || request.signal.aborted) return;
@@ -156,9 +162,20 @@ export function startBroadcastSync(context, url, volume, trimMs, report, fail, o
       block.buffer = decoded;
       stage = 'audio scheduling';
       drainReady();
+      consecutiveFailures = probeAt = 0;
     } catch {
-      // Keep the later successes. The next pump retries just this block.
-      if (blocks.get(seq) === block) stalledAt = stage;
+      if (blocks.get(seq) !== block) return;
+      stalledAt = stage;
+      block.buffer = undefined;
+      const now = performance.now();
+      // Keep later successes, spacing retries across clock refreshes. Save
+      // the last try for just before playout when fetching far ahead.
+      const delay = (250 + 200 * Math.random()) * 2 ** (attempt - 1);
+      const untilDue = manifest.epoch + trimMs + seq * 1000 - clock.at(now);
+      block.retryAt = now + Math.max(delay, attempt === blockAttempts - 1 ? untilDue - 850 : 0);
+      // A whole failed batch warrants a single probe at a time. One decoded
+      // block opens the normal fetch window again, including after a stall.
+      if (++consecutiveFailures >= maxDownloads) probeAt = now + 450 + 300 * Math.random();
     } finally {
       clearTimeout(timeout);
       block.request = null;
@@ -169,14 +186,15 @@ export function startBroadcastSync(context, url, volume, trimMs, report, fail, o
     clearTimeout(blockTimer);
     const current = drainReady();
     const last = Math.min(manifest.last, current + 9);
-    let slots = options.concurrency ?? Infinity;
+    const now = performance.now();
+    let slots = probeAt ? (now >= probeAt ? 1 : 0) : Math.min(options.concurrency ?? maxDownloads, maxDownloads);
     for (const block of blocks.values()) if (block.request) slots--;
     let confirm = confirmDelivery && ![...blocks.values()].some(block => block.confirm && block.request);
     for (let seq = next; seq <= last && slots > 0; seq++) {
       const block = blocks.get(seq);
-      if (block?.buffer || block?.request) continue;
+      if (block && (block.buffer || block.request || block.attempt >= blockAttempts || block.retryAt > now)) continue;
       slots--;
-      void download(seq, confirm);
+      void download(seq, confirm, (block?.attempt ?? 0) + 1);
       confirm = false;
     }
     const playing = context.currentTime >= firstSound && context.currentTime < end;
@@ -269,7 +287,11 @@ export function startBroadcastSync(context, url, volume, trimMs, report, fail, o
     nowPlaying() { return trackAtSample(tracks, position()?.seconds * programmeRate); },
     setVolume(value) { gain.gain.setTargetAtTime(value, context.currentTime, 0.01); },
     setTrim(value) { trimMs = value; refresh(); },
-    buffered() { return Math.max(0, end - context.currentTime); },
+    buffered() {
+      const now = context.currentTime;
+      return scheduled.reduce((seconds, { plan }) =>
+        seconds + Math.max(0, plan.end - Math.max(now, plan.start)), 0);
+    },
     stop() {
       stopped = true;
       context.onstatechange = null;

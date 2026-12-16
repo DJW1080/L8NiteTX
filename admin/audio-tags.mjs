@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
 import { devNull } from 'node:os';
 import { extname } from 'node:path';
+import { OperationError } from './operation-error.mjs';
 import { promisify } from 'node:util';
 
 const run = promisify(execFile);
@@ -13,6 +14,27 @@ const formats = new Map([
 
 export function audioDemuxer(path) {
   return formats.get(extname(path).toLowerCase());
+}
+
+// Older music may predate full upload validation. A surviving name alone
+// does not prove that the transmitter can start the recording.
+export async function canStartRecording(path) {
+  const format = audioDemuxer(path);
+  if (!format) return false;
+  const input = format === 'mov' ? ['-enable_drefs', '0'] : [];
+  try {
+    await run(process.env.L8NITE_FFMPEG || 'ffmpeg', [
+      '-nostdin', '-v', 'error', '-nostats', '-xerror', '-abort_on', 'empty_output',
+      '-threads', '1', '-filter_threads', '1', '-protocol_whitelist', 'file', '-f', format,
+      ...input, '-i', path, '-map', '0:a:0', '-frames:a', '1', '-f', 'null', '-',
+    ], { timeout: 3000, maxBuffer: 65536, windowsHide: true });
+    return true;
+  } catch (error) {
+    if (error.killed || error.code === 'ENOENT' || error.code === 'EACCES') {
+      throw new OperationError(503, 'Could not check the recording. Please retry shortly.');
+    }
+    return false;
+  }
 }
 
 export function audioFileFingerprint(info) {

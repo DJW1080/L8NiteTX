@@ -171,7 +171,7 @@ export function createArtwork(libraryPath, { cacheDirectory, playoutRoot } = {})
     return result;
   }
 
-  async function forTrack(filename, { persist = false } = {}) {
+  async function describeSource(filename) {
     if (typeof filename !== 'string' || !isAbsolute(filename)) return null;
     const root = playoutRoot && inside(playoutRoot, filename) ? playoutRoot : libraryPath;
     if (!inside(root, filename)) return null;
@@ -183,7 +183,24 @@ export function createArtwork(libraryPath, { cacheDirectory, playoutRoot } = {})
       if (!inside(library, path)) return null;
       const info = await lstat(path, { bigint: true });
       if (!info.isFile()) return null;
-      const id = fileKey(path, info);
+      return { path, format, id: fileKey(path, info), changedAt: Number(info.ctimeMs) };
+    } catch {
+      return null;
+    }
+  }
+
+  // The journal can replay a cue long after a different file took its place.
+  // Capture the cache key without waiting for image extraction.
+  async function sourceAt(filename, at) {
+    const source = await describeSource(filename);
+    return source && source.changedAt <= at ? source.id : null;
+  }
+
+  async function forTrack(filename, { persist = false, expectedSource } = {}) {
+    try {
+      const source = await describeSource(filename);
+      if (!source || (expectedSource !== undefined && source.id !== expectedSource)) return null;
+      const { path, format, id } = source;
       let entry = covers.get(id);
 
       if (entry && entry.retryAfter <= Date.now()) {
@@ -227,5 +244,5 @@ export function createArtwork(libraryPath, { cacheDirectory, playoutRoot } = {})
     return await covers.get(id)?.image ?? await readDiskCover(cacheDirectory, id);
   }
 
-  return { forTrack, imageFor };
+  return { forTrack, imageFor, sourceAt };
 }

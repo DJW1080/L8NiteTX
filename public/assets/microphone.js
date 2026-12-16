@@ -39,19 +39,25 @@ let generation = 0;
 let input;
 let selectedDevice = '';
 let session;
+let releasing = false;
 
 function render() {
   const connecting = opening === 'talk' || (session && !session.ready);
   const on = Boolean(session?.ready && !session.ending);
-  enable.disabled = !available || !supported || opening === 'talk' || Boolean(session);
+  const closing = releasing || Boolean(session?.ending);
+  enable.disabled = !available || !supported || opening === 'talk' || Boolean(session) || releasing;
   enable.textContent = opening === 'setup' ? 'Cancel setup' : input ? 'Close input' : 'Set up input';
-  talk.disabled = !available || !supported || opening === 'setup' || session?.ending || (input?.muted && !session);
+  talk.disabled = !available || !supported || opening === 'setup' || (input?.muted && !session);
+  // A native disabled button drops keyboard focus. Guard clicks while the
+  // last frames drain and the server releases this input.
+  if (closing && !talk.disabled) talk.setAttribute('aria-disabled', 'true');
+  else talk.removeAttribute('aria-disabled');
   talkLabel.textContent = connecting ? 'Cancel' : on ? 'Mic On' : 'Mic Off';
   talk.setAttribute('aria-label', connecting ? 'Cancel microphone connection' :
     on ? 'Mic On, turn microphone off' : 'Mic Off, turn microphone on');
   talk.setAttribute('aria-pressed', String(on));
   panel.toggleAttribute('data-talking', on && !input?.muted);
-  state.textContent = session?.ending ? 'Off' : input?.muted ? 'Muted' : on ? 'On' : connecting ? 'Connecting…' :
+  state.textContent = closing && available ? 'Releasing…' : input?.muted ? 'Muted' : on ? 'On' : connecting ? 'Connecting…' :
     opening ? 'Opening…' : input ? 'Ready' : 'Off';
   inputs.hidden = !input;
   device.disabled = Boolean(session || opening);
@@ -71,7 +77,12 @@ function disable(message = '') {
     clearTimeout(previous.timeout);
     previous.abort.abort();
     // keepalive also covers leaving the page with the microphone on.
-    void fetch(endpoint, { method: 'DELETE', headers: { 'X-Talk-Id': previous.id }, keepalive: true }).catch(() => {});
+    releasing = true;
+    void fetch(endpoint, { method: 'DELETE', headers: { 'X-Talk-Id': previous.id }, keepalive: true,
+      signal: AbortSignal.timeout(2500) }).catch(() => {}).finally(() => {
+        releasing = false;
+        render();
+      });
   }
   if (input) {
     input.unwatch?.();
@@ -115,7 +126,7 @@ export function showMicrophoneAvailability({ microphoneAvailable: configured, st
     disable(configured === false ? 'Microphone input requires a connected local transmitter.' :
       !onAir ? 'Start the broadcast to use the microphone.' : 'Open the studio over HTTPS or localhost in a browser with microphone support.');
   } else {
-    if (enable.disabled && !session && !opening) feedback.textContent = '';
+    if (enable.disabled && !session && !opening && !releasing) feedback.textContent = '';
     render();
   }
 }
@@ -226,7 +237,7 @@ async function sendFrames(active) {
 }
 
 async function start() {
-  if (session || talk.disabled || document.hidden || input.track.muted || input.track.readyState === 'ended') return;
+  if (session || releasing || talk.disabled || document.hidden || input.track.muted || input.track.readyState === 'ended') return;
   const active = { id: crypto.randomUUID(), abort: new AbortController(), sequence: 0,
     monitorMuted: monitor.muted, ready: false, sending: false, queue: [] };
   session = active;
@@ -255,6 +266,7 @@ talk.addEventListener('keydown', event => {
   if (event.repeat && event.key === 'Enter') event.preventDefault();
 });
 talk.addEventListener('click', () => {
+  if (releasing || session?.ending) return;
   if (opening === 'talk') return disable();
   if (session) return finish();
   if (input) void start();

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -18,6 +18,7 @@ async function fixture(t) {
   await mkdir(libraryPath);
   const playlistId = randomUUID();
   const track = { id: '1'.repeat(64), name: 'test.mp3' };
+  await copyFile(new URL('../samples/night-bus.mp3', import.meta.url), join(libraryPath, track.name));
   await writeFile(join(directory, 'saved.json'), JSON.stringify([{ id: playlistId, name: 'Fixture mix', tracks: [track] }]));
   const dispatched = [];
   let selection = { id: '', revision: '', repeat: true };

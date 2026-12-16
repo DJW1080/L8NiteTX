@@ -12,15 +12,15 @@
   <link rel="stylesheet" href="/assets/air-light.css?v=mobile-uptime">
   <link rel="stylesheet" href="/assets/pagination.css">
   <link rel="stylesheet" href="/assets/studio-console.css?v=studio-source">
-  <link rel="stylesheet" href="/assets/studio-mixer.css?v=console">
+  <link rel="stylesheet" href="/assets/studio-mixer.css?v=desk-2">
   <script src="/assets/theme.js?v=neon-library"></script>
   <script type="module" src="/assets/studio-pages.js"></script>
   <script type="module" src="/assets/unlock-celebration.js?v=equaliser"></script>
   <script type="module" src="/assets/encoder-install.js"></script>
-  <script type="module" src="/assets/transmit.js?v=desk"></script>
+  <script type="module" src="/assets/transmit.js?v=desk-2"></script>
   <script type="module" src="/assets/library.js?v=studio-guard"></script>
-  <script type="module" src="/assets/playlists.js?v=desk"></script>
-  <script type="module" src="/assets/account.js?v=desk"></script>
+  <script type="module" src="/assets/playlists.js?v=desk-2"></script>
+  <script type="module" src="/assets/account.js?v=desk-2"></script>
   <script type="module" src="/assets/program-admin.js?v=studio-guard"></script>
   <script type="module" src="/assets/visitors.js?v=viewer"></script>
   <script type="module" src="/assets/listener-telemetry.js?v=known-counts"></script>
@@ -201,7 +201,7 @@
           <div class="mic-input" data-mic-input hidden>
             <label for="mic-device">Microphone input</label>
             <select id="mic-device" data-mic-device><option value="">System default</option></select>
-            <label for="mic-level">Input level</label>
+            <label for="mic-level">On-air mic level</label>
             <meter id="mic-level" data-mic-level min="0" max="1" value="0"></meter>
           </div>
           </details>
@@ -287,14 +287,14 @@
         <section class="encoder-install" data-encoder-install aria-labelledby="encoder-install-title">
           <h3 id="encoder-install-title">Desktop encoder</h3>
           <p class="studio-hint">Use the standalone encoder to broadcast line-in with the studio tab closed.</p>
-          <a class="button secondary" data-install-windows href="/assets/install-encoder-windows.cmd?v=studio-guard" download hidden>Install for Windows 11</a>
-          <a class="button secondary" data-install-mint href="/assets/l8nite-line-in-encoder.deb?v=studio-guard" download hidden>Install for Linux Mint</a>
+          <a class="button secondary" data-install-windows href="/assets/install-encoder-windows.cmd?v=1.0.3" download hidden>Install for Windows 11</a>
+          <a class="button secondary" data-install-mint href="/assets/l8nite-line-in-encoder.deb?v=1.0.3" download hidden>Install for Linux Mint</a>
           <p class="studio-hint" data-install-hint hidden></p>
           <details class="studio-hint">
             <summary>Broadcast from PC line-in manually</summary>
             <p>With Python 3.8+ and FFmpeg installed, open the studio tunnel on the PC with the recording input:</p>
             <p><code>ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:8005:127.0.0.1:8005 your-user@your-server</code></p>
-            <p><a href="/assets/line-in-encoder.py?v=studio-guard" download>Download the line-in encoder</a>. In the download folder run
+            <p><a href="/assets/line-in-encoder.py?v=1.0.3" download>Download the line-in encoder</a>. In the download folder run
               <code>py -3 line-in-encoder.py</code> on Windows 11 or <code>python3 line-in-encoder.py</code> on Linux Mint (requires pactl).</p>
             <p>Choose an input, enter the studio source password and confirm. Press Ctrl+C to return to scheduled playback.</p>
           </details>

@@ -1,3 +1,4 @@
+import { audioDemuxer, canStartRecording } from './audio-tags.mjs';
 import { createRecordings } from './playlist-recordings.mjs';
 import { createPlaylistSwitches } from './playlist-switches.mjs';
 import { createHash, randomUUID } from 'node:crypto';
@@ -60,6 +61,9 @@ export function createPlaylists({ directory, libraryPath, listTracks, commit, co
     return value && (value.id === '' || validPlaylistId(value.id)) &&
       (value.revision === '' || validPlaylistId(value.revision)) &&
       typeof value.repeat === 'boolean' && Array.isArray(value.tracks) && value.tracks.length <= maxTracks &&
+      (value.trackBytes === undefined || (Array.isArray(value.trackBytes) &&
+        value.trackBytes.length === value.tracks.length &&
+        value.trackBytes.every(size => size === null || (Number.isSafeInteger(size) && size >= 0)))) &&
       value.tracks.every((path) => typeof path === 'string' && isAbsolute(path) &&
         (validTrackName(relative(libraryPath, path)) || recordings.pinned(path)));
   }
@@ -139,6 +143,24 @@ export function createPlaylists({ directory, libraryPath, listTracks, commit, co
     }
   }
 
+  // A local import can match its saved hash but still have no decodable audio.
+  // Cache only successful checks, by content and decoder. Verify the bytes again
+  // after FFmpeg returns so an external replacement cannot validate other audio.
+  const decodable = new Set();
+  async function playable(track) {
+    const digest = await recordings.identify(track);
+    const path = join(libraryPath, track.name);
+    const key = audioDemuxer(path) + ':' + digest;
+    if (decodable.has(key)) return true;
+    if (!await canStartRecording(path)) return false;
+    if (await recordings.identify(track) !== digest) {
+      throw new OperationError(409, 'Recording changed while checking audio. Refresh and retry.');
+    }
+    if (decodable.size >= 4096) decodable.delete(decodable.values().next().value);
+    decodable.add(key);
+    return true;
+  }
+
   // Called under the shared write lock. Resolve renamed and duplicate recordings
   // by the same identity rules as playout, without publishing any pins.
   async function ensureScheduledTracks(shows, excludingId, choices) {
@@ -154,12 +176,13 @@ export function createPlaylists({ directory, libraryPath, listTracks, commit, co
     const identify = t => cached(digests, t.id, () => recordings.identify(t));
     for (const entry of choices ?? await saved()) {
       if (!assignments.has(entry.id)) continue;
-      let playable = false, affected = !excludingId;
+      let ready = false, affected = !excludingId;
       for (const ref of entry.tracks) {
-        if (await resolveTrack(ref, available, identify)) { playable = true; break; }
+        const track = await resolveTrack(ref, available, identify);
+        if (track && await playable(track)) { ready = true; break; }
         if (excluded && (ref.digest ? ref.bytes === excluded.bytes && ref.digest === await identify(excluded) : ref.id === excludingId)) affected = true;
       }
-      if (affected && !playable) {
+      if (affected && !ready) {
         throw new OperationError(409, `“${entry.name}” needs at least one available track for “${assignments.get(entry.id)}”. Add a track or change the schedule first.`);
       }
     }
@@ -310,11 +333,24 @@ export function createPlaylists({ directory, libraryPath, listTracks, commit, co
       }
 
       const available = await library();
-      const previous = new Map(entries[index]?.tracks.map((track) => [track.id, track]));
+      const originals = entries[index]?.tracks ?? [];
+      const previous = new Map(originals.map(track => [track.id, track]));
+      // Positions refer to the revision checked above. Only a newly selected
+      // row (null) should replace saved bytes when a library ID is reused.
+      const retained = input.retained;
+      if (retained !== undefined && (!id || !Array.isArray(retained) || retained.length !== trackIds.length ||
+        !retained.every(i => i === null || (Number.isInteger(i) && i >= 0 && i < originals.length)))) {
+        throw new OperationError(400, 'Invalid playlist positions. Reopen the playlist.');
+      }
       const tracks = [];
-      for (const trackId of trackIds) {
+      for (const [position, trackId] of trackIds.entries()) {
         const live = available.byId.get(trackId);
-        const track = live ? await reference(live) : previous.get(trackId);
+        const original = retained ? originals[retained[position]] : previous.get(trackId);
+        if (original && original.id !== trackId &&
+            (!live || !original.digest || await recordings.identify(live) !== original.digest)) {
+          throw new OperationError(409, 'A playlist recording changed. Review the selection before saving.');
+        }
+        const track = original?.digest ? original : live ? await reference(live) : original;
         if (!track) throw new OperationError(409, 'A selected track is no longer in the library. Refresh and try again.');
         tracks.push(track);
       }
@@ -375,29 +411,49 @@ export function createPlaylists({ directory, libraryPath, listTracks, commit, co
       throw new OperationError(400, 'Choose a saved playlist or the library rotation.');
     }
 
-    const current = await active();
-    const state = { ...current, id: id ?? '', revision, tracks: [] };
+    const preparation = deadline !== undefined ? commit.allowTransport?.() : undefined;
+    const ready = async () => {
+      if (preparation) await preparation.drain();
+      return !preparation?.cancelled && canStart();
+    };
+    const missed = () => ({ missed: true, confirmed: false, message: preparation?.cancelled
+      ? 'The scheduled start was cancelled by a Stop request.'
+      : 'The scheduled start minute has passed. Playback was left as selected.' });
+    let current, state;
     let message = 'Library rotation selected.';
     const created = new Set();
     let written = false;
     try {
+      current = await active();
+      state = { ...current, id: id ?? '', revision, tracks: [], trackBytes: [] };
       if (id !== null) {
+        if (!await ready()) return missed();
         const playlist = (await saved()).find(entry => entry.id === id);
         if (!playlist) throw missingPlaylist();
+        if (!await ready()) return missed();
         const available = await library();
+        const identify = async track => await ready() ? recordings.identify(track) : undefined;
         for (const ref of playlist.tracks) {
-          const track = await resolveTrack(ref, available);
-          if (track) state.tracks.push(await recordings.pin(track, ref.digest ?? await recordings.identify(track), created));
+          if (!await ready()) return missed();
+          const track = await resolveTrack(ref, available, identify);
+          if (!await ready()) return missed();
+          if (!track || (!state.tracks.length && !await playable(track))) continue;
+          const digest = ref.digest ?? await identify(track);
+          if (!await ready()) return missed();
+          state.tracks.push(await recordings.pin(track, digest, created));
+          state.trackBytes.push(track.bytes ?? null);
         }
-        if (!canStart()) return { missed: true, confirmed: false, message: 'The scheduled start minute has passed. Playback was left as selected.' };
+        if (!await ready()) return missed();
         if (!state.tracks.length) throw new OperationError(409, 'This playlist has no available tracks.');
         message = state.tracks.length < playlist.tracks.length ? 'Playlist selected. Unavailable tracks were skipped.' : 'Playlist selected.';
       }
       if (deadline !== undefined) {
         await writeState(scheduledFile, state);
-        if (!canStart()) {
+        // From here until selection is recorded, all commands must be serial again.
+        await preparation?.close();
+        if (preparation?.cancelled || !canStart()) {
           await unlink(scheduledFile);
-          return { missed: true, confirmed: false };
+          return missed();
         }
         // The candidate is never the startup playlist until selection is acknowledged.
         written = true;
@@ -425,6 +481,7 @@ export function createPlaylists({ directory, libraryPath, listTracks, commit, co
       await writeState(activeFile, state);
       written = true;
     } finally {
+      if (preparation) await preparation.close();
       if (!written && created.size) {
         await recordings.discard(created, new Set(current.tracks)).catch(e => console.warn('Unused playout copy cleanup deferred:', e.code));
       }
@@ -472,7 +529,10 @@ export function createPlaylists({ directory, libraryPath, listTracks, commit, co
     }
     const selected = entries.find(entry => entry.id === current.id);
     const paths = [];
-    for (const path of current.tracks) {
+    const trackBytes = [];
+    let unresolvedActiveTracks = 0;
+    let ready = false;
+    for (const [index, path] of current.tracks.entries()) {
       const pinRef = recordings.pinned(path);
       if (pinRef) {
         try {
@@ -482,6 +542,8 @@ export function createPlaylists({ directory, libraryPath, listTracks, commit, co
             await recordings.adoptPin(path, available.byId, savedRef);
           }
           paths.push(path);
+          trackBytes.push((await lstat(path)).size);
+          ready ||= await canStartRecording(path);
           continue;
         } catch (error) { if (error.code !== 'ENOENT') throw error; }
       }
@@ -490,26 +552,43 @@ export function createPlaylists({ directory, libraryPath, listTracks, commit, co
       const ref = pinRef ?? selected?.tracks.find(t => t.name === name && t.id === track?.id);
       if (pinRef && (!track || await recordings.identify(track) !== pinRef.digest)) {
         const savedRef = selected?.tracks.find(item => item.digest === pinRef.digest);
-        track = savedRef && await resolveTrack(savedRef, available);
+        // The active revision can predate the saved playlist. Its immutable
+        // path stores the digest. Older backups may not yet have a size hint.
+        const size = current.trackBytes?.[index] ?? savedRef?.bytes;
+        track = undefined;
+        for (const candidate of available.byId.values()) {
+          if ((size == null || candidate.bytes === size) && await recordings.identify(candidate) === pinRef.digest) {
+            track = candidate;
+            break;
+          }
+        }
         if (!track) {
           // A removed recording may legitimately leave an unavailable immutable path.
           paths.push(path);
-          unresolved++;
+          trackBytes.push(size ?? null);
+          unresolvedActiveTracks++;
           continue;
         }
       }
       if (!track || !ref?.digest || await recordings.identify(track) !== ref.digest) {
         throw new OperationError(409, 'Cannot verify active recording: ' + name + '. Review the active playlist before updating.');
       }
+      ready ||= await playable(track);
+      trackBytes.push(track.bytes ?? null);
       paths.push(checkOnly ? path : await recordings.pin(track, ref.digest));
+    }
+    if (current.id && !ready) {
+      throw new OperationError(409, 'The active playlist has no playable recording. Restore the audio or select another playlist before updating.');
     }
     if (!checkOnly) {
       if (changed) await writeState(savedFile, entries);
-      if (paths.some((path, i) => path !== current.tracks[i])) {
-        await writeState(activeFile, { ...current, tracks: paths, revision: randomUUID() });
+      const moved = paths.some((path, i) => path !== current.tracks[i]);
+      if (moved || trackBytes.some((size, i) => size !== current.trackBytes?.[i])) {
+        await writeState(activeFile, { ...current, tracks: paths, trackBytes, revision: moved ? randomUUID() : current.revision });
       }
     }
-    return { playlists: entries.length, activeTracks: paths.length, unresolvedLegacyTracks: unresolved };
+    return { playlists: entries.length, activeTracks: paths.length - unresolvedActiveTracks,
+      unresolvedActiveTracks, unresolvedLegacyTracks: unresolved };
   }
 
   const switchFile = join(directory, 'switches.json');

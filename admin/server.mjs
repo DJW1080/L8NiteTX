@@ -316,7 +316,7 @@ export function createAdminHandler({
     audienceHistory.start();
   }
   if (runStudio) startStudio();
-  const playHistory = createPlayHistory({ directory: programDirectory });
+  const playHistory = createPlayHistory({ directory: programDirectory, artwork: operations.artwork });
   let nextAttemptSweep = 0;
   let checkingPasswords = 0;
   let publicVerifications = 0;
@@ -370,9 +370,9 @@ export function createAdminHandler({
         const keys = new Set(missing.map(track => track.key));
         for (const key of retryCover.keys()) if (!keys.has(key)) retryCover.delete(key);
         for (const track of missing) {
-          if (!track.path || retryCover.get(track.key) > Date.now()) continue;
+          if (!track.path || !track.artworkSource || retryCover.get(track.key) > Date.now()) continue;
           retryCover.set(track.key, Date.now() + 60000);
-          const url = await operations.artwork?.forTrack(track.path, { persist: true });
+          const url = await operations.artwork?.forTrack(track.path, { persist: true, expectedSource: track.artworkSource });
           const artworkId = artworkPath.exec(url)?.[1];
           if (artworkId) await playHistory.rememberArtwork([{ ...track, artworkId }]);
         }
@@ -404,7 +404,7 @@ export function createAdminHandler({
       async function recoverHistoryCovers() {
         try {
           const missing = await playHistory.missingArtwork();
-          const recovered = await operations.historyArtwork.recover(missing.filter(track => !track.key?.startsWith('cue:')));
+          const recovered = await operations.historyArtwork.recover(missing.filter(track => !track.path && !track.key?.startsWith('cue:')));
           if (recovered.length) await playHistory.rememberArtwork(recovered);
         } catch {
           // History still works if the library is temporarily unavailable.

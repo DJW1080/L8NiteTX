@@ -1,9 +1,14 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { copyFile, lstat, mkdir, mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { createPlaylistScheduler } from '../admin/playlist-scheduler.mjs';
+import { createCommitQueue } from '../admin/operation-queue.mjs';
+import { createRecordings, libraryFileId } from '../admin/playlist-recordings.mjs';
+import { createPlaylists } from '../admin/playlists.mjs';
+import { createCommandReceipts } from '../admin/skip-receipts.mjs';
 
 const noon = Date.parse('2026-12-08T12:00:00Z');
 const minute = 60_000;
@@ -105,4 +110,134 @@ test('expiry during playlist preparation is visible as a missed start', async (t
   }) } });
   await worker.tick();
   assert.equal((await createWorker().status()).state, 'missed');
+});
+
+async function slowPlayout(t, lostReply = false) {
+  const { directory, clock, createWorker } = await fixture(t, []);
+  clock.time = noon;
+  const libraryPath = join(directory, 'music');
+  await mkdir(libraryPath);
+  const name = 'last-light.mp3';
+  const song = join(libraryPath, name);
+  await copyFile(new URL('../samples/' + name, import.meta.url), song);
+  const stat = await lstat(song, { bigint: true });
+  const track = { name, id: libraryFileId(name, stat), bytes: Number(stat.size) };
+  const commit = createCommitQueue();
+  const calls = [];
+  const controls = createCommandReceipts(join(directory, 'commands.json'), commit, async (_, request) => {
+    calls.push(request.action);
+    if (lostReply) throw new Error('Lost Stop acknowledgement');
+    return 'ok';
+  }, () => clock.time);
+  const recordings = createRecordings(directory, libraryPath);
+  const copying = gate(), release = gate();
+  let copies = 0;
+  const playlists = createPlaylists({ directory, libraryPath, commit,
+    listTracks: async () => ({ tracks: [track] }),
+    command: async line => { calls.push(line.split(' ')[0]); return 'ok'; },
+    recordings: { ...recordings, async pin(...args) {
+      copies++;
+      copying.open();
+      await release.waiting;
+      return recordings.pin(...args);
+    } },
+  });
+  const { id } = await playlists.save({ name: 'Noon', trackIds: [track.id, track.id] });
+  const schedule = { get: async () => ({
+    timeZone: 'UTC', entries: [{ start: '12:00', title: 'Noon', playlistId: id }],
+  }) };
+  const worker = createWorker({ playlists, schedule });
+  return { worker, playlists, playlistId: id, controls, calls, clock, directory, commit, copies: () => copies,
+    copying: copying.waiting, release: release.open };
+}
+
+for (const lost of [false, true]) {
+  test('Stop interrupts a blocked scheduled copy and cancels the claimed start' +
+      (lost ? ' even with a lost acknowledgement' : ''), async t => {
+    const s = await slowPlayout(t, lost);
+    const run = s.worker.tick();
+    await s.copying;
+    let edit = false;
+    const queued = s.commit(() => { edit = true; });
+    const id = noon + '-' + randomUUID();
+    try {
+      const first = s.controls.start(id, { action: 'stop' });
+      const retry = s.controls.start(id, { action: 'stop' });
+      const result = await first;
+      assert.equal(result.state, lost ? 'unconfirmed' : 'confirmed');
+      assert.deepEqual(await retry, result);
+      assert.deepEqual(s.calls, ['stop']);
+      assert.equal(edit, false, 'other writers remain behind the playout lock');
+    } finally {
+      s.release();
+      await Promise.all([run, queued]);
+    }
+    assert.equal(s.copies(), 1);
+    const status = await s.worker.status();
+    assert.equal(status.state, 'missed');
+    assert.match(status.message, /cancelled by a Stop/);
+    assert.deepEqual((await s.playlists.active()).tracks, []);
+    assert.deepEqual(await readdir(join(s.directory, 'playout')), []);
+    await s.worker.tick();
+    assert.deepEqual(s.calls, ['stop']);
+  });
+}
+
+test('the first slow copy crossing the deadline prevents starting the second one', async t => {
+  const s = await slowPlayout(t);
+  s.clock.time += minute - 1000;
+  const run = s.worker.tick();
+  await s.copying;
+  s.clock.time += 4500;
+  s.release();
+  await run;
+  assert.equal(s.copies(), 1);
+  assert.equal((await s.worker.status()).state, 'missed');
+  assert.deepEqual(s.calls, []);
+});
+
+test('duplicate and expired Stop requests cannot cancel a new scheduled start', async t => {
+  const s = await slowPlayout(t);
+  const stop = { action: 'stop' };
+  const id = noon + '-' + randomUUID();
+  await s.controls.start(id, stop);
+  const run = s.worker.tick();
+  await s.copying;
+  try {
+    assert.equal((await s.controls.start(id, stop)).state, 'confirmed');
+    assert.equal((await s.controls.start((noon - minute) + '-' + randomUUID(), stop)).state, 'expired');
+  } finally {
+    s.release();
+    await run;
+  }
+  assert.equal((await s.worker.status()).state, 'started');
+  assert.deepEqual(s.calls, ['stop', 'tx.scheduled_start']);
+});
+
+test('a queued Stop takes precedence once scheduled preparation begins', async t => {
+  const s = await slowPlayout(t);
+  const run = s.playlists.withScheduledPlayout(activate =>
+    activate({ playlistId: s.playlistId }, { deadline: noon + minute }));
+  const stop = s.controls.start(noon + '-' + randomUUID(), { action: 'stop' });
+  s.release();
+  assert.equal((await run).missed, true);
+  assert.equal((await stop).state, 'confirmed');
+  assert.equal(s.copies(), 0);
+  assert.deepEqual(s.calls, ['stop']);
+});
+
+test('an earlier manual Start cannot run after Stop when preparation completes', async t => {
+  const s = await slowPlayout(t);
+  const run = s.worker.tick();
+  await s.copying;
+  try {
+    const start = s.controls.start(noon + '-' + randomUUID(), { action: 'start' });
+    const stop = s.controls.start(noon + '-' + randomUUID(), { action: 'stop' });
+    assert.equal((await stop).state, 'confirmed');
+    assert.equal((await start).state, 'confirmed');
+  } finally {
+    s.release();
+    await run;
+  }
+  assert.deepEqual(s.calls, ['start', 'stop']);
 });

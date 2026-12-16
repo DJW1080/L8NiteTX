@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { execFileSync } from 'node:child_process';
+import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { createArtwork } from '../admin/artwork.mjs';
 import { createPlayHistory } from '../admin/play-history.mjs';
 
 const session = 1700000000;
@@ -73,6 +75,7 @@ test('v1 history survives upgrade and recovered source marks replace provisional
 test('the service persists the next transition while a cover for the previous track is still loading', async t => {
   const { createAdminHandler } = await import('../admin/server.mjs');
   const directory = await directoryFor(t);
+  const artworkId = 'c'.repeat(64);
   let snapshot = journal([mark(0, 'Slow cover', '/music/slow.flac')]);
   let finishCover, startedCover;
   const coverStarted = new Promise(resolve => { startedCover = resolve; });
@@ -86,7 +89,7 @@ test('the service persists the next transition while a cover for the previous tr
     return { unref() {} };
   });
   createAdminHandler({ programDirectory: directory, runStudio: false, monitorHistory: true,
-    operations: { broadcastCues: () => snapshot, artwork: { forTrack: (_path, options) => {
+    operations: { broadcastCues: () => snapshot, artwork: { sourceAt: () => artworkId, forTrack: (_path, options) => {
       assert.equal(options.persist, true);
       startedCover();
       return new Promise(resolve => { finishCover = resolve; });
@@ -96,11 +99,75 @@ test('the service persists the next transition while a cover for the previous tr
   await nextPoll();
   const read = () => createPlayHistory({ directory }).get();
   assert.deepEqual((await read()).map(track => track.endedAt), [iso(.28), iso(.15)]);
-  const artworkId = 'c'.repeat(64);
   finishCover('/radio-artwork/' + artworkId + '.jpg');
   const deadline = performance.now() + 2000;
   while ((await read())[1].artworkId !== artworkId && performance.now() < deadline) {
     await new Promise(resolve => timer(resolve, 10));
   }
   assert.equal((await read())[1].artworkId, artworkId);
+});
+
+test('history retries match the original file after restart and skip reused paths and unverified legacy paths', async t => {
+  const { createAdminHandler } = await import('../admin/server.mjs');
+  const directory = await directoryFor(t);
+  const music = join(directory, 'music');
+  await mkdir(music);
+  const stable = join(music, 'stable.mp3');
+  const reused = join(music, 'song.mp3');
+  execFileSync('ffmpeg', ['-nostdin', '-loglevel', 'error', '-i', 'samples/last-light.mp3',
+    '-i', 'public/assets/station-cover.jpg', '-map', '0:a', '-map', '1:v', '-c', 'copy',
+    '-disposition:v', 'attached_pic', stable]);
+  await copyFile('samples/last-light.mp3', reused);
+  const artwork = createArtwork(music, { cacheDirectory: join(directory, 'covers') });
+  const start = Math.ceil(Date.now() / 1000) + 1;
+  const source = { session: start, zero, cues: [mark(2, 'Original', reused), mark(0, 'Stable', stable)],
+    closedAt: start + 3 };
+  const history = createPlayHistory({ directory, artwork });
+  await history.observeJournal(source);
+  const file = join(directory, 'play-history.json');
+  const old = JSON.parse(await readFile(file));
+  old.recent.unshift({ title: 'Legacy', artist: 'Artist', path: stable, endedAt: iso(-1) });
+  await writeFile(file, JSON.stringify(old));
+  await copyFile(stable, reused);
+  assert.ok(await artwork.forTrack(reused), 'the replacement has a usable cover');
+  const timer = globalThis.setTimeout;
+  t.mock.method(globalThis, 'setTimeout', (fn, delay, ...args) =>
+    fn.name === 'observeBroadcast' || fn.name === 'recoverHistoryCovers' ? { unref() {} } : timer(fn, delay, ...args));
+  let unverified;
+  createAdminHandler({ programDirectory: directory, runStudio: false, monitorHistory: true,
+    operations: { broadcastCues: () => source, artwork, historyArtwork: { recover(entries) {
+      unverified = entries.filter(entry => entry.path);
+      return [];
+    } } } });
+  const read = () => createPlayHistory({ directory }).get();
+  const deadline = performance.now() + 3000;
+  while (!(await read()).at(-1).artworkId && performance.now() < deadline) {
+    await new Promise(resolve => timer(resolve, 10));
+  }
+  const rows = await read();
+  assert.equal(rows[0].artworkId, undefined);
+  assert.equal(rows[1].artworkId, undefined);
+  assert.match(rows[2].artworkId, /^[0-9a-f]{64}$/);
+  assert.deepEqual(unverified, []);
+  assert.deepEqual(Object.keys(rows[1]).sort(), ['artist', 'endedAt', 'title']);
+  assert.equal(await artwork.sourceAt(reused, session * 1000), null, 'a missed historical cue predates the new file');
+});
+
+test('status observations retain the original fingerprint and discard late mismatched cover results', async t => {
+  const directory = await directoryFor(t);
+  const first = '1'.repeat(64), second = '2'.repeat(64);
+  let source = first;
+  const history = createPlayHistory({ directory, artwork: { sourceAt: () => source } });
+  const status = { state: 'on-air', title: 'Track' };
+  const current = { path: '/music/song.mp3', elapsed: 1 };
+  await history.observe(status, current);
+  source = second;
+  await history.observe(status, current);
+  await history.observe({ state: 'off-air' });
+  const [track] = await history.missingArtwork();
+  assert.equal(track.artworkSource, first);
+  await history.rememberArtwork([{ ...track, artworkId: second }]);
+  assert.equal((await history.get())[0].artworkId, undefined);
+  await history.rememberArtwork([{ ...track, artworkId: first }]);
+  assert.equal((await history.get())[0].artworkId, first);
 });

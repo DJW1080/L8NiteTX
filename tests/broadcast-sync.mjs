@@ -1,10 +1,123 @@
 import assert from 'node:assert/strict';
+import { webcrypto } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 
 const moduleSource = await readFile(new URL('../public/assets/broadcast-sync.js', import.meta.url), 'utf8');
-const { createPlaybackClock, planBlock, followNativeClock } = await import('data:text/javascript,' + encodeURIComponent(moduleSource));
+const { createPlaybackClock, planBlock, followNativeClock, startBroadcastSync } =
+  await import('data:text/javascript,' + encodeURIComponent(moduleSource));
 const close = (a, b, epsilon = 0.00001) => assert.ok(Math.abs(a - b) < epsilon, `${a} vs ${b}`);
+
+// Drive both timers and the speaker from one clock. Each timer tick includes
+// the microtasks for any manifest, block requests and decoder work it starts.
+function syncFixture(t, { epoch = 0, available = () => true, decode = true, duration = 1, maxSeq = Infinity } = {}) {
+  let now = 0, taskId = 0;
+  const tasks = new Map();
+  const requests = [], failures = [];
+  if (!globalThis.crypto) {
+    globalThis.crypto = webcrypto;
+    t.after(() => { delete globalThis.crypto; });
+  }
+  t.mock.method(performance, 'now', () => now);
+  t.mock.method(Math, 'random', () => 0.5);
+  t.mock.method(globalThis, 'setTimeout', (fn, delay) => {
+    tasks.set(++taskId, { fn, at: now + delay });
+    return taskId;
+  });
+  t.mock.method(globalThis, 'clearTimeout', id => tasks.delete(id));
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    if (options.method === 'HEAD') return {};
+    const block = String(url).match(/\/(\d+)\.flac/);
+    if (block) {
+      const seq = Number(block[1]);
+      requests.push({ seq, at: now });
+      return { ok: available(seq, now), arrayBuffer: async () => new ArrayBuffer(0) };
+    }
+    const last = Math.min(maxSeq, Math.floor((now - epoch) / 1000) + 9);
+    return { ok: true, headers: { get: () => null }, json: async () =>
+      ({ serverMs: now, epoch, generation: 'a'.repeat(24), first: Math.max(0, last - 21), last }) };
+  });
+  const context = {
+    state: 'running', resume: async () => {}, close: async () => {},
+    get currentTime() { return now / 1000; },
+    createGain: () => ({ gain: {}, connect() {}, disconnect() {} }),
+    createBufferSource: () => ({ playbackRate: {}, connect() {}, start() {}, stop() {}, disconnect() {} }),
+    async decodeAudioData() {
+      if (!decode) throw new Error('Invalid audio');
+      return { duration };
+    },
+  };
+  const player = startBroadcastSync(context, new URL('https://example.invalid/radio-sync'), 1, 0, () => {},
+    (_, stage) => failures.push(stage));
+  t.after(() => player.stop());
+  async function advance(target) {
+    await new Promise(resolve => setImmediate(resolve));
+    while (tasks.size) {
+      const [id, { fn, at }] = [...tasks].sort((a, b) => a[1].at - b[1].at)[0];
+      if (at > target) break;
+      tasks.delete(id);
+      now = at;
+      fn();
+      await new Promise(resolve => setImmediate(resolve));
+    }
+    now = target;
+  }
+  return { player, requests, advance, failures };
+}
+
+test('the buffer excludes the cold start wait and only counts unplayed audio', async t => {
+  const { player, advance } = syncFixture(t, { epoch: 9000, maxSeq: 0 });
+  await advance(0);
+  close(player.buffered(), 1);
+  await advance(4500);
+  close(player.buffered(), 1);
+  await advance(9500);
+  close(player.buffered(), 0.5);
+  await advance(10500);
+  close(player.buffered(), 0);
+});
+
+test('the buffer excludes silent gaps between scheduled sources', async t => {
+  const { player, advance } = syncFixture(t, { epoch: 8000, maxSeq: 1, duration: 0.5 });
+  await advance(0);
+  close(player.buffered(), 1);
+  await advance(8750);
+  close(player.buffered(), 0.5);
+  await advance(9250);
+  close(player.buffered(), 0.25);
+});
+
+for (const [stage, mode] of [['audio download', { available: () => false }], ['FLAC decoding', { decode: false }]]) {
+  test('fast ' + stage + ' failures have a bounded retry budget', async t => {
+    const { requests, advance, failures } = syncFixture(t, mode);
+    await advance(22500);
+    assert.deepEqual(failures, [stage]);
+    assert.ok(requests.length < 60, 'repeated failures use occasional recovery requests');
+    assert.deepEqual(requests.filter(r => !r.at).map(r => r.seq), [0, 1, 2, 3, 4]);
+    assert.ok(requests.every(({ seq, at }) => at < (seq + 1) * 1000), 'no expired requests');
+  });
+}
+
+test('a five-second outage recovers in sync and fills the buffer again', async t => {
+  const { player, requests, advance, failures } = syncFixture(t, { available: (_, at) => at >= 5000 });
+  await advance(7000);
+  assert.deepEqual(failures, []);
+  assert.ok(requests.filter(r => r.at < 5000).length < 20);
+  close(player.position().seconds, 7);
+  assert.ok(player.buffered() >= 7);
+});
+
+test('an isolated missing block backs off, keeps a final attempt near playout and skips the expired hole', async t => {
+  const { player, requests, advance, failures } = syncFixture(t, { available: seq => seq !== 9 });
+  await advance(10500);
+  assert.deepEqual(failures, []);
+  const tries = requests.filter(r => r.seq === 9).map(r => r.at);
+  assert.equal(tries.length, 4);
+  assert.ok(tries[1] - tries[0] >= 250 && tries[2] - tries[1] > tries[1] - tries[0]);
+  assert.ok(tries[3] >= 8000 && tries[3] < 10000);
+  assert.equal(requests.filter(r => r.seq === 10).length, 1);
+  close(player.position().seconds, 10.5);
+});
 
 test('listeners on separate networks render the same sample despite different join times and output delays', () => {
   // Model the device's actual speaker separately from its scheduling clock.

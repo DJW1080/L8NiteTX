@@ -1,9 +1,9 @@
-import { startBroadcastSync } from './broadcast-sync.js?v=mobile-sync-9';
+import { startBroadcastSync } from './broadcast-sync.js?v=block-recovery';
 import { showPCSourceStatus } from './pc-source.js?v=studio-guard';
-import { showMicrophoneAvailability } from './microphone.js?v=desk';
+import { showMicrophoneAvailability } from './microphone.js?v=desk-2';
 import { mountStudioMeters } from './studio-meters.js?v=desk';
 import { studioCommand } from './studio-commands.js';
-import { showMaster } from './studio-output.js?v=studio-guard';
+import { showMaster } from './studio-output.js?v=desk-2';
 import { mountListenerSpectrum } from './listener-spectrum.js?v=retained-peaks';
 import { checkSession, confirmOperation, transmitRequest } from './transmit-api.js?v=studio-guard';
 import { createStationClock, formatTrackTime, formatUptime } from './radio-clock.js';
@@ -65,7 +65,7 @@ let onAir = false;
 let transmitter = 'unavailable';
 let source;
 let savedSource;
-let savingSource = false;
+let requestedSource;
 let attempt = 0;
 const stationClock = createStationClock();
 const showSpectrum = mountListenerSpectrum(document.querySelector('.programme-spectrum'),
@@ -195,7 +195,7 @@ for (const [id, { label, cover }] of studioSources) {
 
 function showStudioSource(value) {
   if (!studioSources.has(value)) return;
-  if (savedSource !== value) sourceFeedback.textContent = '';
+  if (!requestedSource && savedSource !== value) sourceFeedback.textContent = '';
   savedSource = value;
   for (const key of sourcePicker.children) {
     key.disabled = !operator;
@@ -204,24 +204,36 @@ function showStudioSource(value) {
 }
 
 async function selectStudioSource(studioSource) {
-  if (!operator || savingSource || !savedSource || studioSource === savedSource) return;
-  savingSource = true;
+  const busy = Boolean(requestedSource);
+  if (!operator || !savedSource || (!busy && studioSource === savedSource)) return;
+  requestedSource = studioSource;
+  sourceFeedback.textContent = 'Saving ' + studioSources.get(studioSource).label + '…';
+  if (busy) return;
   sourcePicker.setAttribute('aria-busy', 'true');
-  sourceFeedback.textContent = 'Saving…';
   try {
-    // Finish any earlier status read before saving to avoid restoring a stale choice.
-    const result = await withStatusPaused(() => transmitRequest('studio-source', {
-      method: 'PUT', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ studioSource }),
-    }));
-    if (result.studioSource !== studioSource) throw new Error('The station did not confirm the source.');
-    showStudioSource(result.studioSource);
-    sourceFeedback.textContent = 'Live source saved.';
+    // Serialize writes and keep only the latest selection made during a save.
+    await withStatusPaused(async () => {
+      let target;
+      do {
+        target = requestedSource;
+        try {
+          const result = await transmitRequest('studio-source', {
+            method: 'PUT', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ studioSource: target }),
+          });
+          if (result.studioSource !== target) throw new Error('The station did not confirm the source.');
+          showStudioSource(target);
+        } catch (error) {
+          if (target === requestedSource || window.l8niteSessionExpired) throw error;
+        }
+      } while (target !== requestedSource);
+    });
+    sourceFeedback.textContent = studioSources.get(savedSource).label + ' saved.';
   } catch (error) {
     showStudioSource(savedSource);
     sourceFeedback.textContent = error.message;
   } finally {
-    savingSource = false;
+    requestedSource = undefined;
     sourcePicker.removeAttribute('aria-busy');
     void refreshStatus();
   }
@@ -264,10 +276,10 @@ function renderStatus(status, transitMs = 0, requestedAt) {
   onAir = state === 'on-air';
   transmitter = status.transmitter ?? 'unavailable';
   source = status.source;
-  showMaster(status.masterLevel, stationClock);
+  showMaster(status.masterLevel, stationClock, requestedAt);
   showMicrophoneAvailability(status);
   showPCSourceStatus(status, requestedAt);
-  if (!savingSource) showStudioSource(status.studioSource);
+  if (!requestedSource) showStudioSource(status.studioSource);
 
   if (stateLabel.dataset.broadcastState !== state) {
     stateLabel.dataset.broadcastState = state;
@@ -318,7 +330,7 @@ export function refreshStatus(manual = false) {
       const transitMs = stationClock.sync(status.clock, requestedAt);
       renderStatus(status, transitMs, requestedAt);
     })
-    .catch(() => renderStatus({ state: 'unavailable' }))
+    .catch(() => renderStatus({ state: 'unavailable' }, 0, requestedAt))
     .finally(() => {
       refreshing = undefined;
       refreshButton.disabled = false;

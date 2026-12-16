@@ -112,10 +112,23 @@ end
 
 def can_apply_playlist(selected) =
   previous = selection()
+  # Recheck at handover in case a file changed after the studio preflight.
+  # Bound the total probe time and leave the current queue untouched on failure.
+  until_at = time() + 1.
+  def playable(path) =
+    budget = until_at - time()
+    if budget <= 0. or not track_exists(path) then false
+    else
+      probe = request.create(path)
+      ready = request.resolve(content_type=ordered, timeout=budget, probe)
+      request.destroy(probe)
+      ready
+    end
+  end
   # Library rotation and repeat-only changes do not replace the ordered tracks.
   selected.id == "" or
     (selected.id == previous.id and selected.revision == previous.revision) or
-    list.exists(track_exists, selected.tracks)
+    list.exists(playable, selected.tracks)
 end
 
 def apply_playlist(selected) =

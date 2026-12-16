@@ -126,6 +126,12 @@ class SourceCues(unittest.TestCase):
                     self.assertEqual(schedule(missing['revision'], int(time.time()) + 30), b'invalid')
                     active_file.write_text(json.dumps(missing))
                     self.assertEqual(command('tx.playlist'), b'invalid')
+                    # A file may still exist after an incomplete manual import.
+                    damaged = root / 'playlists/broken.mp3'
+                    damaged.write_bytes(b'corrupt file')
+                    scheduled_file.write_text(json.dumps({**scheduled, 'tracks': [str(damaged)]}))
+                    self.assertEqual(schedule(scheduled['revision'], int(time.time()) + 30), b'invalid')
+                    self.assertEqual(command('tx.status'), b'rotation')
                     active_file.write_text(json.dumps(original))
                     self.assertEqual(json.loads(command('tx.selection'))['id'], original['id'])
                     beta = handover('Beta', alpha)

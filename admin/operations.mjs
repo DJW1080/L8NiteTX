@@ -12,7 +12,7 @@ import { createCommandReceipts } from './skip-receipts.mjs';
 import { createCommitQueue } from './operation-queue.mjs';
 import { createArtwork } from './artwork.mjs';
 import { createHistoryArtwork } from './history-artwork.mjs';
-import { audioDemuxer, audioFileFingerprint, checkSamples, countSamples } from './audio-tags.mjs';
+import { audioDemuxer, audioFileFingerprint, canStartRecording, checkSamples, countSamples } from './audio-tags.mjs';
 import { createLibraryMetadata } from './library-metadata.mjs';
 import { createLibraryLevels, levelLimits } from './library-levels.mjs';
 
@@ -183,27 +183,6 @@ async function publishTrack(path, libraryPath, name) {
   throw new OperationError(409, 'Too many tracks have that name. Rename the file and try again.');
 }
 
-// Older music may predate full upload validation. A surviving name alone
-// does not prove that the transmitter can start the recording.
-async function canStartRecording(path) {
-  const format = audioDemuxer(path);
-  if (!format) return false;
-  const input = format === 'mov' ? ['-enable_drefs', '0'] : [];
-  try {
-    await run(process.env.L8NITE_FFMPEG || 'ffmpeg', [
-      '-nostdin', '-v', 'error', '-nostats', '-xerror', '-abort_on', 'empty_output',
-      '-threads', '1', '-filter_threads', '1', '-protocol_whitelist', 'file', '-f', format,
-      ...input, '-i', path, '-map', '0:a:0', '-frames:a', '1', '-f', 'null', '-',
-    ], { timeout: 3000, maxBuffer: 65536, windowsHide: true });
-    return true;
-  } catch (error) {
-    if (error.killed || error.code === 'ENOENT' || error.code === 'EACCES') {
-      throw new OperationError(503, 'Could not check the remaining recordings. Retry deletion shortly.');
-    }
-    return false;
-  }
-}
-
 // Each upload owns a single file in a private mkdtemp folder. Only remove
 // these known files. Never recurse into unexpected content or follow links.
 async function cleanUpload(folder, stagingPath) {
@@ -309,6 +288,8 @@ export function createOperations({
     await recoverDeletions();
     return task();
   });
+  commit.allowTransport = enqueue.allowTransport;
+  commit.transport = task => enqueue.transport(task, commit);
   // Use the existing ledger so a lost skip response remains queryable across upgrades.
   const controls = createCommandReceipts(join(dirname(levelsFile), 'skip-receipts.json'), commit,
     (deadline, { action, level }) => sendCommand(controlSocket,

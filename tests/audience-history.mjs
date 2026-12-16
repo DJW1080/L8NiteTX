@@ -77,6 +77,36 @@ test('renewal requires prior audio delivery on the same timeline', () => {
   assert.deepEqual(clients.read().ids, []);
 });
 
+test('finished blocks still count bytes but cannot revive an explicitly stopped play', () => {
+  let tick = 0;
+  const clients = createSyncAudience(() => tick);
+  clients.block(play(1), 'Chrome', 100, 'a');
+  clients.stop(play(1));
+  clients.stop(play(2)); // A Stop can even beat the first delivery.
+  tick = 500;
+  clients.block(play(1), 'Chrome', 200, 'a');
+  clients.block(play(2), 'Chrome', 300, 'a');
+  assert.equal(clients.renew(play(1), 'a'), false);
+  assert.deepEqual(clients.read().ids, []);
+  clients.block(play(3), 'Chrome', 400, 'a');
+  assert.deepEqual(clients.read().ids, [play(3)]);
+  assert.equal(clients.read().totalBytes, 1000);
+  assert.equal(clients.read().complete, true);
+  tick = 30000;
+  clients.block(play(1), 'Chrome', 500, 'b');
+  assert.deepEqual(clients.read().ids, [play(1)], 'short-lived stop records expire');
+});
+
+test('native connection loss permits immediate reconnection with the same play ID', () => {
+  const clients = createSyncAudience();
+  clients.block(play(1), 'Safari', 100);
+  clients.disconnect(play(1));
+  assert.deepEqual(clients.read().ids, []);
+  clients.block(play(1), 'Safari', 200);
+  assert.deepEqual(clients.read().ids, [play(1)]);
+  assert.equal(clients.read().totalBytes, 300);
+});
+
 test('combined observations persist sessions and first peak, leave gaps, and survive restarts', async t => {
   const directory = await temporaryDirectory(t);
   const origin = Date.UTC(2026, 0, 1);

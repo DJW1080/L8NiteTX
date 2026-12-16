@@ -32,6 +32,8 @@ export const syncRelayAgent = 'L8Nite-TX-sync-relay/1';
 // A heartbeat can renew that session on the same playable timeline.
 export function createSyncAudience(now = () => performance.now(), capacity = 4096) {
   const clients = new Map();
+  const stopped = new Map();
+  const validId = id => typeof id === 'string' && /^[a-f0-9]{32}$/.test(id);
   const lifetime = 12000;
   let nextConnection = 0;
   let totalBytes = 0;
@@ -41,6 +43,10 @@ export function createSyncAudience(now = () => performance.now(), capacity = 409
     for (const [id, client] of clients) {
       if (client.last + lifetime > at) break;
       clients.delete(id);
+    }
+    for (const [id, until] of stopped) {
+      if (until > at) break;
+      stopped.delete(id);
     }
   }
 
@@ -64,10 +70,11 @@ export function createSyncAudience(now = () => performance.now(), capacity = 409
       const at = now();
       expire(at);
       totalBytes += bytes;
-      if (typeof id !== 'string' || !/^[a-f0-9]{32}$/.test(id)) {
+      if (!validId(id)) {
         unknownUntil = at + lifetime;
         return;
       }
+      if (stopped.has(id)) return;
       const entry = clients.get(id);
       clients.delete(id);
       if (clients.size >= capacity) {
@@ -80,7 +87,19 @@ export function createSyncAudience(now = () => performance.now(), capacity = 409
       client.bytes += bytes;
       clients.set(id, client);
     },
-    stop(id) { clients.delete(id); },
+    // A native player can reuse the same Play ID after losing its connection.
+    disconnect(id) { clients.delete(id); },
+    stop(id) {
+      if (!validId(id)) return;
+      const at = now();
+      expire(at);
+      clients.delete(id);
+      // Stop can arrive before a pending GET finishes, even the first one.
+      // Ignore late registrations for two heartbeat windows, keeping bytes.
+      stopped.delete(id);
+      stopped.set(id, at + 2 * lifetime);
+      if (stopped.size > capacity) stopped.delete(stopped.keys().next().value);
+    },
     read() {
       const at = now();
       expire(at);
@@ -420,7 +439,7 @@ export function createBroadcastSync(input = 'http://127.0.0.1:8018/studio.ogg', 
         clearTimeout(listener.joinTimer);
         if (mobileListeners.get(id)?.response !== response) return;
         mobileListeners.delete(id);
-        if (!probe) audience.stop(id);
+        if (!probe) audience.disconnect(id);
         updateIdleTimer();
       });
       awaitMobileAudio(listener);

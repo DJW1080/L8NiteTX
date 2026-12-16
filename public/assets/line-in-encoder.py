@@ -95,9 +95,18 @@ class Capture:
                 packet = self.packets.get(timeout=min(0.1, remaining))
             except queue.Empty:
                 continue
+            if not packet:
+                return b""
             data.extend(packet)
-            # Require a useful first packet before taking over the programme.
-            if not packet or not first or len(data) >= 4096:
+            if not first:
+                return data
+            if len(data) >= 4096:
+                # The pipe has no ID3 or Xing tags. Verify consecutive MPEG-1
+                # Layer III frames at the configured 320 kbps and 44.1 kHz.
+                frame = 144 * 320000 // 44100 + ((data[2] >> 1) & 1)
+                for offset in (0, frame):
+                    if data[offset:offset+2] != b"\xff\xfb" or data[offset+2] & 0xfc != 0xe0:
+                        return b""
                 return data
 
     def stop(self):
@@ -110,7 +119,7 @@ class Capture:
 def broadcast(capture, password, port=8005):
     command = [FFMPEG, "-nostdin", "-hide_banner", "-loglevel", "error", *capture,
                "-vn", "-ac", "2", "-ar", "44100", "-c:a", "libmp3lame", "-b:a", "320k",
-               "-write_xing", "0", "-f", "mp3", "-flush_packets", "1", "pipe:1"]
+               "-write_xing", "0", "-id3v2_version", "0", "-f", "mp3", "-flush_packets", "1", "pipe:1"]
     with subprocess.Popen(command, stdout=subprocess.PIPE) as encoder:
         audio = Capture(encoder)
         try:

@@ -24,6 +24,8 @@ function readTrack(value) {
   const track = { title, artist: cleanText(value.artist) };
   const artworkId = readArtworkId(value.artworkId);
   if (artworkId) track.artworkId = artworkId;
+  const artworkSource = readArtworkId(value.artworkSource);
+  if (artworkSource) track.artworkSource = artworkSource;
   if (typeof value.key === 'string') track.key = value.key.slice(0, 100);
   if (typeof value.path === 'string') track.path = value.path.slice(0, 4096);
   return track;
@@ -41,7 +43,7 @@ function validSession(value) {
   return Number.isFinite(value) && value > 0 && value < 8.64e12;
 }
 
-export function createPlayHistory({ directory, maxEntries = 24 }) {
+export function createPlayHistory({ directory, maxEntries = 24, artwork }) {
   if (!Number.isSafeInteger(maxEntries) || maxEntries < 1) throw new RangeError('maxEntries must be a positive integer.');
 
   const file = join(directory, 'play-history.json');
@@ -110,6 +112,18 @@ export function createPlayHistory({ directory, maxEntries = 24 }) {
     return [{ ...track, endedAt }, ...recent].slice(0, maxEntries);
   }
 
+  // Only bind the source when a new path is observed. Re-reading a stored
+  // path on restart could silently identify a replacement recording.
+  async function bindArtwork(track, at) {
+    if (!track?.path) return;
+    try {
+      const source = readArtworkId(await artwork?.sourceAt?.(track.path, at));
+      if (source) track.artworkSource = source;
+    } catch {
+      // A missing recording must not delay the history journal.
+    }
+  }
+
   // Each encoder session anchors its sample zero to wall time. Its journal can
   // include older pre-connect marks: only the last of those was on this output.
   function observeJournal(raw) {
@@ -143,6 +157,10 @@ export function createPlayHistory({ directory, maxEntries = 24 }) {
           if (continuing && sample === cursor.sample) {
             // The source can fill in metadata for an existing mark.
             if (!sameTrack(active, track) || active?.path !== track?.path) {
+              if (track?.path && track.path === active?.path) {
+                track.artworkSource = active.artworkSource;
+                track.artworkId = active.artworkId;
+              } else await bindArtwork(track, Date.parse(at));
               active = track && { ...track, startedAt: at };
               changed = true;
             }
@@ -153,6 +171,7 @@ export function createPlayHistory({ directory, maxEntries = 24 }) {
               if (!cursor || !active?.startedAt || active.startedAt >= at) active = null;
             }
             recent = finish(active, at, recent);
+            await bindArtwork(track, Date.parse(at));
             active = track && { ...track, startedAt: at };
             changed = true;
           }
@@ -198,6 +217,11 @@ export function createPlayHistory({ directory, maxEntries = 24 }) {
         active: nextTrack && { ...nextTrack, ...(path && { path }) },
         recent: finished ? finish(active, new Date(observedAt - (track && elapsed !== null ? elapsed * 1000 : 0)).toISOString(), recent) : recent,
       };
+      if (nextTrack === active && next.active?.path !== active?.path) {
+        delete next.active.artworkSource;
+        delete next.active.artworkId;
+      }
+      await bindArtwork(next.active, observedAt - (elapsed ?? 0) * 1000);
       await save(state.cursor ? { ...state, sampled: next } : next);
       lastElapsed = elapsed;
     });
@@ -223,14 +247,15 @@ export function createPlayHistory({ directory, maxEntries = 24 }) {
     return enqueue(async () => {
       await load();
       const updates = new Map(entries.filter(entry => readArtworkId(entry?.artworkId))
-        .map(entry => [entry.key ?? historyKey(entry), entry.artworkId]));
+        .map(entry => [entry.key ?? historyKey(entry), entry]));
       let changed = false;
       function enrich(track) {
         if (!track || track.artworkId) return track;
-        const id = updates.get(track.key) ?? updates.get(historyKey(track));
-        if (!id) return track;
+        const entry = updates.get(track.key) ?? updates.get(historyKey(track));
+        if (!entry || entry.path !== track.path || entry.artworkSource !== track.artworkSource ||
+            (track.artworkSource && entry.artworkId !== track.artworkSource)) return track;
         changed = true;
-        return { ...track, artworkId: id };
+        return { ...track, artworkId: entry.artworkId };
       }
       const apply = list => ({ active: enrich(list.active), recent: list.recent.map(enrich) });
       const next = { ...state, ...apply(state) };

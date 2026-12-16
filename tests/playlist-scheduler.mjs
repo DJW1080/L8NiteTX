@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { lstat, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { copyFile, lstat, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
@@ -15,8 +15,10 @@ import { createAdminHandler } from '../admin/server.mjs';
 
 async function libraryTrack(directory, name) {
   const path = join(directory, name);
-  await writeFile(path, name);
-  return { id: libraryFileId(name, await lstat(path, { bigint: true })), name, bytes: Buffer.byteLength(name) };
+  if (name.endsWith('.mp3')) await copyFile(new URL('../samples/' + name, import.meta.url), path);
+  else await writeFile(path, name);
+  const info = await lstat(path, { bigint: true });
+  return { id: libraryFileId(name, info), name, bytes: Number(info.size) };
 }
 
 async function fixture(t, start = '23:00') {

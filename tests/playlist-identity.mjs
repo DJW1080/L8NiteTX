@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { copyFile, lstat, mkdir, mkdtemp, open, readFile, readdir, rename, rm, unlink, writeFile } from 'node:fs/promises';
+import { copyFile, lstat, mkdir, mkdtemp, open, readFile, readdir, rename, rm, unlink, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import test from 'node:test';
@@ -167,7 +167,9 @@ test('failed and expired preparations reclaim only their new pins and display th
     await api.save({ name, trackIds: names.map(name => tracks.find(track => track.name === name).id) });
     return (await api.choices()).find(list => list.name === name).id;
   }
-  for (const name of ['a.mp3', 'b.mp3', 'c.mp3']) await writeFile(join(music, name), name.repeat(8192));
+  for (const [i, sample] of ['last-light', 'after-hours', 'soft-circuit'].entries()) {
+    await copyFile(new URL('../samples/' + sample + '.mp3', import.meta.url), join(music, 'abc'[i] + '.mp3'));
+  }
   const a = await makeList('A', ['on-air.mp3', 'a.mp3']);
   const b = await makeList('B', ['b.mp3']);
   const c = await makeList('C', ['a.mp3', 'b.mp3', 'c.mp3']);
@@ -289,4 +291,70 @@ test('a retried playlist creation returns the original ID after restart and keep
   await again.save({ name: 'Sunrise (updated)', trackIds: input.trackIds, revision: current.revision }, first.id);
   assert.deepEqual(await api.save(input), first);
   assert.equal((await api.choices()).find(e => e.id === first.id).name, 'Sunrise (updated)');
+});
+
+test('damaged imports cannot displace the current show or satisfy the last scheduled track check', async t => {
+  const { api, listTracks, music, active, lists, file } = await fixture(t);
+  await writeFile(join(music, 'broken.mp3'), 'corrupt file');
+  const [bad, good] = (await listTracks()).tracks.sort((a,b) => a.name.localeCompare(b.name));
+  const { id } = await api.save({ name: 'Imports', trackIds: [bad.id, good.id] });
+  const shows = [{ playlistId: id, title: 'Overnight' }];
+  await api.ensureScheduledTracks(shows);
+  await assert.rejects(api.ensureScheduledTracks(shows, good.id), { status: 409 });
+  await api.activate({ playlistId: id });
+  assert.deepEqual((await api.active()).tracks.map(path => basename(path)), [good.name]);
+  const before = await readFile(active);
+  await unlink(file);
+  await assert.rejects(api.ensureScheduledTracks(shows), { status: 409 });
+  await assert.rejects(api.activate({ playlistId: id }, { deadline: Date.now() + 60000 }), { status: 409 });
+  await assert.rejects(api.activate({ playlistId: id }), { status: 409 });
+  assert.deepEqual(await readFile(active), before);
+  assert.ok(!(await readdir(lists)).includes('scheduled.json'));
+});
+
+test('a metadata-preserving replacement needs an explicit new selection, even after a playlist rename', async t => {
+  const { api, listTracks, saved, file } = await fixture(t);
+  await utimes(file, 1700000000, 1700000000);
+  const [old] = (await listTracks()).tracks;
+  const { id } = await api.save({ name: 'Protect audio', trackIds: [old.id] });
+  const read = async () => JSON.parse(await readFile(saved)).find(entry => entry.id === id);
+  const first = await read();
+  const bytes = await readFile(file);
+  bytes[bytes.length - 1] ^= 1;
+  await writeFile(file, bytes);
+  await utimes(file, 1700000000, 1700000000);
+  assert.equal((await listTracks()).tracks[0].id, old.id);
+  const missing = async () => (await api.list()).playlists.find(p => p.id === id).tracks[0].available === false;
+  assert.ok(await missing());
+  for (const retained of [undefined, [0]]) {
+    await api.save({ name: 'Retain', trackIds: [old.id], retained, revision: (await read()).revision }, id);
+    assert.equal((await read()).tracks[0].digest, first.tracks[0].digest);
+    assert.ok(await missing());
+  }
+  await api.save({ name: 'Replace', trackIds: [old.id], retained: [null], revision: (await read()).revision }, id);
+  assert.notEqual((await read()).tracks[0].digest, first.tracks[0].digest);
+  assert.equal(await missing(), false);
+});
+
+test('an older active revision can be restored after the track was renamed and the saved playlist was edited', async t => {
+  const { api, makeApi, id, file, saved, active, music, lists, listTracks } = await fixture(t);
+  await api.migrate();
+  await api.activate({ playlistId: id });
+  const original = await readFile(file);
+  const other = join(music, 'new.mp3');
+  await copyFile(new URL('../samples/last-light.mp3', import.meta.url), other);
+  const next = (await listTracks()).tracks.find(t => t.name === 'new.mp3');
+  await api.save({ name: 'Revised', trackIds: [next.id], revision: JSON.parse(await readFile(saved))[0].revision }, id);
+  const renamed = join(music, 'renamed.mp3');
+  await rename(file, renamed);
+  await rm(join(lists, 'playout'), { recursive: true });
+  const before = await readFile(active);
+  const check = await makeApi().migrate({ checkOnly: true });
+  assert.deepEqual(await readFile(active), before);
+  assert.equal(check.unresolvedActiveTracks, 0);
+  assert.deepEqual(await makeApi().migrate(), check);
+  assert.deepEqual(await readFile((await api.active()).tracks[0]), original);
+  await rm(join(lists, 'playout'), { recursive: true });
+  await unlink(renamed);
+  await assert.rejects(makeApi().migrate({ checkOnly: true }), /no playable recording/i);
 });

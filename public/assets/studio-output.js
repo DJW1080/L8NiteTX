@@ -12,6 +12,7 @@ const masterValue = document.querySelector('[data-master-value]');
 const apply = document.querySelector('[data-master-apply]');
 const feedback = document.querySelector('[data-master-feedback]');
 let confirmed = null;
+let confirmedAt = -Infinity;
 let editing = false;
 let saving = false;
 
@@ -22,9 +23,11 @@ function displayLevel() {
   apply.disabled = saving || (!levelRequest.pending && (master.disabled || Number(master.value) === confirmed));
 }
 
-export function showMaster(level, stationClock) {
+export function showMaster(level, stationClock, requestedAt) {
   clock = stationClock;
-  if (saving) return;
+  // A poll can finish after Apply with a reading taken before the change.
+  if (saving || requestedAt <= confirmedAt) return;
+  if (level !== confirmed && !levelRequest.pending) feedback.textContent = '';
   confirmed = Number.isInteger(level) && level >= 0 && level <= 100 ? level : null;
   if (confirmed === null) editing = false;
   if (!editing && confirmed !== null) master.value = confirmed;
@@ -44,6 +47,7 @@ document.querySelector('[data-master-form]').addEventListener('submit', async ev
   try {
     const result = await levelRequest.run({ action: 'level', level: Number(master.value) }, clock.now());
     if (result.state === 'confirmed') {
+      confirmedAt = performance.now();
       if (!checking) confirmed = result.masterLevel;
       if (confirmed !== null) master.value = confirmed;
       editing = false;

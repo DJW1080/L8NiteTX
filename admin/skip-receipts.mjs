@@ -87,7 +87,9 @@ export function createCommandReceipts(file, commit, send, now = Date.now) {
       checkRequest(pending.get(id).request, request);
       return pending.get(id).job;
     }
-    const job = commit(async () => {
+    const transport = request.action === 'start' || request.action === 'stop';
+    const enqueue = transport && commit.transport ? commit.transport : commit;
+    const job = enqueue(async cancelPreparation => {
       const history = await read();
       const stored = history.find(row => row.id === id);
       if (stored) {
@@ -103,7 +105,13 @@ export function createCommandReceipts(file, commit, send, now = Date.now) {
       rows.push(entry);
       await save(rows);
       try {
-        const result = now() >= expiry ? 'expired' : await send(expiry, request);
+        // Cancel automation only for a new, live Stop. A lost acknowledgement
+        // must not let the pending schedule turn a stopped transmitter back on.
+        let result = 'expired';
+        if (now() < expiry) {
+          if (request.action === 'stop' && typeof cancelPreparation === 'function') cancelPreparation();
+          result = await send(expiry, request);
+        }
         if (result === 'ok') {
           entry.state = 'confirmed';
           if (request.action === 'stop') onStop?.();

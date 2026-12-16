@@ -28,7 +28,7 @@ def build_mint():
         control = root / "DEBIAN"
         control.mkdir(parents=True)
         (control / "control").write_text(
-            f"Package: {PACKAGE}\nVersion: 1.0.2\nSection: sound\nPriority: optional\n"
+            f"Package: {PACKAGE}\nVersion: 1.0.3\nSection: sound\nPriority: optional\n"
             "Architecture: all\nMaintainer: L8Nite TX <operator@localhost>\n"
             "Depends: python3 (>= 3.8), ffmpeg, pulseaudio-utils, openssh-client\n"
             "Description: Broadcast a PC recording input to L8Nite TX\n"

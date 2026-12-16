@@ -4,7 +4,7 @@ import { mountTrackArtwork } from './assets/track-artwork.js';
 import { studioDisplay, studioTitle } from './assets/studio-sources.js';
 import { playbackDiagnostics, playbackFailure } from './assets/playback-diagnostics.js?v=apple-recovery';
 import { createStationClock, formatTrackTime, formatUptime } from "./assets/radio-clock.js";
-import { followNativeClock, startBroadcastSync } from "./assets/broadcast-sync.js?v=apple-recovery";
+import { followNativeClock, startBroadcastSync } from "./assets/broadcast-sync.js?v=block-recovery";
 import { mountListenerSpectrum } from "./assets/listener-spectrum.js?v=audio-recovery";
 import { mountSchedule } from "./assets/schedule.js?v=visible-zone";
 

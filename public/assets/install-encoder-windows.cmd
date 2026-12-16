@@ -223,9 +223,18 @@ exit /b 1
 :: line-in-encoder.py                 packet = self.packets.get(timeout=min(0.1, remaining))
 :: line-in-encoder.py             except queue.Empty:
 :: line-in-encoder.py                 continue
+:: line-in-encoder.py             if not packet:
+:: line-in-encoder.py                 return b""
 :: line-in-encoder.py             data.extend(packet)
-:: line-in-encoder.py             # Require a useful first packet before taking over the programme.
-:: line-in-encoder.py             if not packet or not first or len(data) >= 4096:
+:: line-in-encoder.py             if not first:
+:: line-in-encoder.py                 return data
+:: line-in-encoder.py             if len(data) >= 4096:
+:: line-in-encoder.py                 # The pipe has no ID3 or Xing tags. Verify consecutive MPEG-1
+:: line-in-encoder.py                 # Layer III frames at the configured 320 kbps and 44.1 kHz.
+:: line-in-encoder.py                 frame = 144 * 320000 // 44100 + ((data[2] >> 1) & 1)
+:: line-in-encoder.py                 for offset in (0, frame):
+:: line-in-encoder.py                     if data[offset:offset+2] != b"\xff\xfb" or data[offset+2] & 0xfc != 0xe0:
+:: line-in-encoder.py                         return b""
 :: line-in-encoder.py                 return data
 :: line-in-encoder.py 
 :: line-in-encoder.py     def stop(self):
@@ -238,7 +247,7 @@ exit /b 1
 :: line-in-encoder.py def broadcast(capture, password, port=8005):
 :: line-in-encoder.py     command = [FFMPEG, "-nostdin", "-hide_banner", "-loglevel", "error", *capture,
 :: line-in-encoder.py                "-vn", "-ac", "2", "-ar", "44100", "-c:a", "libmp3lame", "-b:a", "320k",
-:: line-in-encoder.py                "-write_xing", "0", "-f", "mp3", "-flush_packets", "1", "pipe:1"]
+:: line-in-encoder.py                "-write_xing", "0", "-id3v2_version", "0", "-f", "mp3", "-flush_packets", "1", "pipe:1"]
 :: line-in-encoder.py     with subprocess.Popen(command, stdout=subprocess.PIPE) as encoder:
 :: line-in-encoder.py         audio = Capture(encoder)
 :: line-in-encoder.py         try:

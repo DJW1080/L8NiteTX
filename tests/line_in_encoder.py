@@ -20,6 +20,18 @@ spec.loader.exec_module(encoder)
 
 
 class DesktopEncoder(unittest.TestCase):
+    def test_no_studio_connection_for_empty_truncated_or_header_only_audio(self):
+        spawn = subprocess.Popen
+        for data in (b'', b'ID3' + bytes(42), b'\xff\xfb\xe0\x64' + bytes(1040), b'ID3' + bytes(8192)):
+            def capture(*args, **kwargs):
+                return spawn([sys.executable, "-c", "import sys; sys.stdout.buffer.write(" + repr(data) + ")"],
+                             stdout=subprocess.PIPE)
+            with self.subTest(size=len(data)), patch.object(encoder.subprocess, "Popen", capture), \
+                    patch.object(encoder.socket, "create_connection", side_effect=AssertionError("connected before audio")) as connect:
+                with self.assertRaisesRegex(ValueError, "No audio"):
+                    encoder.broadcast([], "test")
+                connect.assert_not_called()
+
     def test_stall_before_and_after_join_disconnect_and_interrupt(self):
         spawn = subprocess.Popen
         for mode, message in [("startup", "stalled"), ("midstream", "stalled"),
@@ -31,7 +43,7 @@ class DesktopEncoder(unittest.TestCase):
                 nonlocal child
                 command = "import os,time; "
                 if mode != "startup":
-                    command += "os.write(1,bytes(4096)); "
+                    command += r"os.write(1,(b'\xff\xfb\xe0\x64'+bytes(1040))*4); "
                 child = spawn([sys.executable, "-c", command + "time.sleep(10)"], stdout=subprocess.PIPE)
                 return child
 

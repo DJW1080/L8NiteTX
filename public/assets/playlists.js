@@ -1,5 +1,5 @@
 import { confirmOperation, transmitRequest } from './transmit-api.js?v=studio-guard';
-import { refreshStatus } from './transmit.js?v=desk';
+import { refreshStatus } from './transmit.js?v=desk-2';
 import { createPager } from './pagination.js';
 import { byAdded, displayTrack, findTracks } from './track-search.js?v=recent';
 
@@ -412,7 +412,7 @@ function openEditor(playlist) {
   creationId = playlist ? undefined : crypto.randomUUID();
   conflictingRevision = undefined;
   conflict.hidden = true;
-  draft = [...(playlist?.tracks ?? [])];
+  draft = (playlist?.tracks ?? []).map((track, originalIndex) => ({ ...track, originalIndex }));
   library = [];
   recentLibrary = undefined;
   loadingLibrary = true;
@@ -434,7 +434,7 @@ async function loadEditorTracks(opening) {
     library = result.tracks.map(displayTrack);
     recentLibrary = undefined;
     const byId = new Map(library.map(track => [track.id, track]));
-    draft = draft.map(track => byId.get(track.id) ?? track);
+    draft = draft.map(track => track.available === false ? track : { ...track, ...byId.get(track.id) });
     loadingLibrary = false;
     const focusKey = document.activeElement?.dataset.trackAction;
     renderEditor();
@@ -473,7 +473,8 @@ form.addEventListener('submit', async (event) => {
   try {
     const path = editingId ? `playlists/${encodeURIComponent(editingId)}` : 'playlists';
     const result = await transmitRequest(path, jsonBody(editingId ? 'PUT' : 'POST',
-      { name, creationId, revision: editingRevision, trackIds: draft.map(track => track.id) }));
+      { name, creationId, revision: editingRevision, trackIds: draft.map(track => track.id),
+        retained: editingId ? draft.map(track => track.originalIndex ?? null) : undefined }));
     editor.close();
     feedback.textContent = result.message;
     await loadPlaylists();
