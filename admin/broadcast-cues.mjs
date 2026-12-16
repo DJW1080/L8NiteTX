@@ -90,6 +90,7 @@ export function createBroadcastCues(readCues, artworkFor, sourceChanged, now = (
             tracks.set(startSample, track);
           }
           Object.assign(track, trackMetadata(cue.title, cue.artist, cue.path));
+          track.studio = cue.studio === true;
           track.duration = Number.isFinite(cue.duration) && cue.duration > 0 ? cue.duration : null;
           void enrichArtwork(track);
           if (startSample <= first * 44100) break;
@@ -105,7 +106,7 @@ export function createBroadcastCues(readCues, artworkFor, sourceChanged, now = (
         if (track.startSample >= (last + 1) * 44100) break;
         if (track.startSample <= first * 44100) selected = [];
         const { startSample, title, artist, duration, artworkUrl } = track;
-        selected.push({ startSample, title, artist, duration, artworkUrl });
+        selected.push({ startSample, title, artist, duration, artworkUrl, ...(track.studio && { studio: true }) });
       }
       return selected;
     },

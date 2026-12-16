@@ -1,4 +1,4 @@
-import { displayTrack, findTracks } from './track-search.js';
+import { byAdded, byAlbum, byTitle, displayTrack, findTracks } from './track-search.js?v=recent';
 import { confirmOperation, transmitRequest } from './transmit-api.js?v=studio-guard';
 import { uploadTrack } from './upload.js';
 import { createPager } from './pagination.js';
@@ -20,7 +20,6 @@ const pager = createPager(document.querySelector('[data-library-pager]'), render
 
 const number = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 });
 const date = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium' });
-const collator = new Intl.Collator(undefined, { sensitivity: 'base', numeric: true });
 const audioTypes = new Map([['.mp3', 'audio/mpeg'], ['.m4a', 'audio/mp4'], ['.flac', 'audio/flac']]);
 
 let tracks = [];
@@ -66,25 +65,6 @@ function fileSize(bytes) {
   if (bytes >= 1048576) return `${number.format(bytes / 1048576)} MB`;
   if (bytes >= 1024) return `${number.format(bytes / 1024)} KB`;
   return `${number.format(bytes)} B`;
-}
-
-function byTitle(a, b) {
-  return collator.compare(a.title, b.title) || collator.compare(a.name, b.name);
-}
-
-function compareTags(a, b) {
-  if (!a || !b) return Number(Boolean(b)) - Number(Boolean(a));
-  return collator.compare(a, b);
-}
-
-function byAlbum(a, b) {
-  return compareTags(a.artist, b.artist) || compareTags(a.album, b.album) ||
-    (a.discNumber ?? 1) - (b.discNumber ?? 1) ||
-    (a.trackNumber ?? Infinity) - (b.trackNumber ?? Infinity) || byTitle(a, b);
-}
-
-function byAdded(a, b) {
-  return b.addedTime - a.addedTime || byTitle(a, b);
 }
 
 function cell(text) {

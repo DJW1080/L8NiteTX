@@ -126,7 +126,7 @@ test('viewer login unlocks balance and Neon themes without changing studio permi
   for (const method of ['GET', 'HEAD']) assert.equal((await send('/library', method, cookie)).status, 200);
   assert.equal((await send('/visitors', 'GET', cookie)).status, 403);
   for (const [route, method] of [
-    ['/control', 'POST'], ['/account/password','POST'], ['/library/upload','POST'],
+    ['/control', 'POST'], ['/studio-source', 'PUT'], ['/account/password','POST'], ['/library/upload','POST'],
     ['/library/' + 'a'.repeat(64), 'DELETE'], ['/schedule','PUT'], ['/playlists','POST'],
     ['/playlists/activate','GET'], ['/playlists/activate','POST'], ['/playlists/repeat','POST'],
     ['/playlists/abcdef01-1234-1234-1234-123456789012', 'PUT'],

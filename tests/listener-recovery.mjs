@@ -32,7 +32,7 @@ async function openStation(t, handle = () => false, device = 'Pixel 7') {
       if (!file.href.startsWith(publicFiles.href)) throw new Error();
       const content = await readFile(file);
       const mime = { '.js': 'text/javascript', '.json': 'application/json', '.html': 'text/html',
-        '.css': 'text/css', '.jpg': 'image/jpeg', '.svg': 'image/svg+xml' }[extname(file.pathname)];
+        '.css': 'text/css', '.jpg': 'image/jpeg', '.webp': 'image/webp', '.svg': 'image/svg+xml' }[extname(file.pathname)];
       response.writeHead(200, { 'Content-Type': mime || 'application/octet-stream' }).end(content);
     } catch {
       response.writeHead(404).end();
@@ -493,7 +493,9 @@ test('local phone diagnostics report only category, retry, and elapsed time, and
   assert.equal(await panel.count(), 0);
 });
 
-function appleFeed(allowContinuous = false) {
+function appleFeed(allowContinuous = false, tracks = [
+  { startSample: 0, title: 'Studio mix', artist: 'L8Nite TX', duration: 600 },
+]) {
   const block = flac(1);
   const epoch = Date.now() - 1000;
   const generation = 'a'.repeat(24);
@@ -507,8 +509,7 @@ function appleFeed(allowContinuous = false) {
       } else {
         const serverMs = Date.now();
         response.end(JSON.stringify({ epoch, generation, serverMs, first: 0,
-          last: Math.floor((serverMs - epoch) / 1000) + 9,
-          tracks: [{ startSample: 0, title: 'Studio mix', artist: 'L8Nite TX', duration: 600 }] }));
+          last: Math.floor((serverMs - epoch) / 1000) + 9, tracks }));
       }
     } else if (path.startsWith('/radio-sync/' + generation + '/')) {
       if (path.endsWith('.spectrum')) response.end(Buffer.alloc(30 * 72, 28));
@@ -527,6 +528,59 @@ function appleFeed(allowContinuous = false) {
   }
   return { handle, calls };
 }
+
+test('listener switches the studio cover with idle metadata and the audible cue during playback', options, async t => {
+  const { handle } = appleFeed(false, [{ startSample: 0, studio: true, studioSource: 'tape' }]);
+  const artworkUrl = '/radio-artwork/' + 'a'.repeat(64) + '.jpg';
+  const album = await readFile(new URL('assets/station-cover.jpg', publicFiles));
+  let metadata = { studio: true };
+  const { page, origin } = await openStation(t, (path, response, request) => {
+    if (path === '/radio-status') response.end(JSON.stringify({ icestats: { source: { mount: '/studio.ogg' } } }));
+    else if (path === '/radio-now-playing') response.end(JSON.stringify(metadata));
+    else if (path === artworkUrl) response.writeHead(200, { 'Content-Type': 'image/jpeg' }).end(album);
+    else return handle(path, response, request);
+    return true;
+  }, 'Desktop Chrome');
+  const main = page.locator('#listen');
+  const cover = main.locator('.player-cover img:first-child');
+  const art = main.locator('[data-now-artwork]');
+  const label = main.locator('[data-studio-label]');
+  async function check(title, image, source) {
+    await main.getByRole('heading', { name: title, exact: true }).waitFor({ timeout: 5000 });
+    if (source) await label.getByText(source, { exact: true }).waitFor({ timeout: 5000 });
+    else assert.ok(await label.isHidden());
+    assert.equal(await cover.getAttribute('src'), './assets/' + image + '.webp');
+    await cover.evaluate(img => img.decode());
+    assert.ok(await art.isHidden());
+  }
+  async function refresh(next) {
+    metadata = next;
+    await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+  }
+  await page.goto(origin);
+  await check('Live from the studio', 'midnight-vinyl', 'Vinyl');
+  await refresh({ studio: true, studioSource: 'tape' });
+  await check('Live from the studio', 'studio-tape', 'Tape');
+  await refresh({ studio: true, studioSource: 'aux' });
+  await check('Live from the studio', 'studio-aux', 'AUX');
+  await refresh({ studio: true, title: 'Side A' });
+  await check('Side A', 'midnight-vinyl', 'Vinyl');
+  await refresh({ title: 'Side A', artworkUrl });
+  await art.waitFor({ state: 'visible' });
+  assert.equal(await art.getAttribute('src'), artworkUrl);
+  assert.ok(await label.isHidden());
+  assert.equal(await cover.getAttribute('src'), './assets/moonlit-tower.webp');
+  await refresh({});
+  await check('L8Nite Radio', 'moonlit-tower');
+
+  // Buffered studio audio is still playing even though the idle feed has moved on.
+  await main.locator('[data-play]').click();
+  await main.locator('[data-play][data-state=playing]').waitFor({ timeout: 8000 });
+  await check('Live from the studio', 'studio-tape', 'Tape');
+  await main.locator('[data-play]').click();
+  await page.getByRole('button', { name: 'Stop listening', exact: true }).click();
+  await check('L8Nite Radio', 'moonlit-tower');
+});
 
 for (const device of ['Desktop Chrome', 'iPhone 13', 'Pixel 7']) {
   test(device + ' unlocks EQ during playback, filters the signal and bypasses on the same feed', options, async t => {

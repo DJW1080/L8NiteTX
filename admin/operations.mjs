@@ -514,7 +514,8 @@ export function createOperations({
       if (!value || !Number.isFinite(value.elapsed) || value.elapsed < 0) return null;
       const duration = Number.isFinite(value.duration) && value.duration > 0 ? value.duration : null;
       const path = typeof value.path === 'string' ? value.path : null;
-      return { elapsed: value.elapsed, duration, path, ...trackMetadata(value.title, value.artist, path) };
+      return { elapsed: value.elapsed, duration, path, studio: value.studio === true,
+        ...trackMetadata(value.title, value.artist, path) };
     } catch {
       return null;
     }

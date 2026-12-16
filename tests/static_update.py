@@ -402,6 +402,8 @@ class PackagedUpdaterTests(unittest.TestCase):
         cmd = self.backup_fixture(work)
         config = work / "config"
         db = work / "library/admin/visitors.sqlite3"
+        source = db.with_name("studio-source.json")
+        source.write_text(json.dumps({"studioSource": "tape"}))
         with sqlite3.connect(db) as live:
             live.executescript("""
                 CREATE TABLE visitors(id INTEGER PRIMARY KEY, browser TEXT, opens INTEGER);
@@ -434,6 +436,7 @@ class PackagedUpdaterTests(unittest.TestCase):
         snapshot = work / "archived.sqlite3"
         with tarfile.open(output) as archive:
             snapshot.write_bytes(archive.extractfile(str(db.relative_to("/"))).read())
+            self.assertEqual(archive.extractfile(str(source.relative_to("/"))).read(), source.read_bytes())
         self.assertNotIn(b"never-archive-this-hash", snapshot.read_bytes())
         with sqlite3.connect(snapshot) as saved, sqlite3.connect(db) as live:
             self.assertEqual(saved.execute("SELECT * FROM visitor_totals").fetchall(), [(1, 9007, 4)])

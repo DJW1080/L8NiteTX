@@ -11,15 +11,15 @@
   <link rel="stylesheet" href="/assets/transmit.css?v=neon-library">
   <link rel="stylesheet" href="/assets/air-light.css?v=mobile-uptime">
   <link rel="stylesheet" href="/assets/pagination.css">
-  <link rel="stylesheet" href="/assets/studio-console.css?v=studio-guard">
+  <link rel="stylesheet" href="/assets/studio-console.css?v=studio-source">
   <script src="/assets/theme.js?v=neon-library"></script>
   <script type="module" src="/assets/studio-pages.js"></script>
   <script type="module" src="/assets/unlock-celebration.js?v=equaliser"></script>
   <script type="module" src="/assets/encoder-install.js"></script>
-  <script type="module" src="/assets/transmit.js?v=mobile-sync-9"></script>
+  <script type="module" src="/assets/transmit.js?v=studio-source"></script>
   <script type="module" src="/assets/library.js?v=studio-guard"></script>
-  <script type="module" src="/assets/playlists.js?v=mobile-sync-9"></script>
-  <script type="module" src="/assets/account.js?v=mobile-sync-9"></script>
+  <script type="module" src="/assets/playlists.js?v=studio-source"></script>
+  <script type="module" src="/assets/account.js?v=studio-source"></script>
   <script type="module" src="/assets/program-admin.js?v=studio-guard"></script>
   <script type="module" src="/assets/visitors.js?v=viewer"></script>
   <script type="module" src="/assets/listener-telemetry.js?v=known-counts"></script>
@@ -229,17 +229,30 @@
           <h3 id="pc-source-title">Programme source</h3>
           <p class="studio-hint" data-session-remaining hidden></p>
           <p data-pc-current role="status">Checking source…</p>
-          <p class="studio-hint">Select a line-in or USB input from this PC to take over the programme. Keep this studio tab open while broadcasting.</p>
-          <div class="pc-input-picker">
-            <label for="pc-input-device">Recording input</label>
-            <select id="pc-input-device" data-pc-device disabled><option value="">Choose an input</option></select>
-            <button type="button" class="button secondary" data-pc-detect disabled>Find inputs</button>
+          <div class="source-settings">
+            <div>
+              <div class="pc-input-picker">
+                <label for="pc-input-device">Recording input</label>
+                <select id="pc-input-device" data-pc-device disabled><option value="">Choose an input</option></select>
+                <button type="button" class="button secondary" data-pc-detect disabled>Find inputs</button>
+              </div>
+              <p class="studio-hint">Choose a line-in or USB input. Keep this tab open while broadcasting from this PC.</p>
+              <div class="pc-input-actions">
+                <button type="button" class="button primary" data-pc-take disabled>Broadcast selected input</button>
+                <button type="button" class="button secondary" data-pc-stop disabled>Release PC input</button>
+              </div>
+              <p class="studio-hint" data-pc-feedback role="status"></p>
+            </div>
+            <div>
+              <div class="pc-input-picker source-display">
+                <label for="studio-source">Live source</label>
+                <img data-source-preview width="40" height="40" alt="" hidden>
+                <select id="studio-source" data-studio-source aria-describedby="studio-source-hint" disabled></select>
+              </div>
+              <p class="studio-hint" id="studio-source-hint">Listeners see this label and picture when the studio feed is on air. You can change them while broadcasting.</p>
+              <p class="studio-hint" data-source-feedback role="status"></p>
+            </div>
           </div>
-          <div class="pc-input-actions">
-            <button type="button" class="button primary" data-pc-take disabled>Broadcast selected input</button>
-            <button type="button" class="button secondary" data-pc-stop disabled>Release PC input</button>
-          </div>
-          <p class="studio-hint" data-pc-feedback role="status"></p>
         </section>
         <div class="routing-tables">
           <table>

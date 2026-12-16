@@ -335,6 +335,11 @@ h2 { font-size: clamp(21px, 2vw, 28px); line-height: 1.15; font-weight: 750; let
 .playlist-form input { width: 100%; min-height: 42px; padding: 8px 10px; border: 1px solid var(--line-strong); border-radius: 7px; background: var(--input); color: var(--text); font-size: 16px; }
 .playlist-picker { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 16px; margin-top: 19px; }
 .playlist-picker h3 { margin-bottom: 8px; font-size: 17px; font-weight: 690; }
+.playlist-search-tools { display: flex; flex-wrap: wrap; gap: 8px; }
+.playlist-search-tools input { flex: 1 1 175px; min-width: 0; }
+.playlist-search-tools .button { min-height: 42px; flex: 1 0 auto; }
+.playlist-search-tools .button::before { content: '↓'; width: 1em; }
+.playlist-search-tools .button[aria-pressed="true"]::before { content: '✓'; }
 .playlist-pick-list { max-height: 230px; overflow: auto; margin-top: 8px; padding-inline: 1px 5px; }
 .playlist-pick-row { min-height: 43px; gap: 8px; font-size: 14px; }
 .playlist-pick-actions { flex-wrap: nowrap; gap: 3px; }

@@ -98,7 +98,7 @@ export function createSyncAudience(now = () => performance.now(), capacity = 409
 // The segment muxer reports a file only after closing it. Readers share the
 // finished bytes, including across track changes and live DJ handovers.
 export function createBroadcastSync(input = 'http://127.0.0.1:8018/studio.ogg', {
-  readCues, artworkFor, maxMobile = 512, maxMobilePerAddress = 128, clock = stationTime,
+  readCues, artworkFor, getStudioSource, maxMobile = 512, maxMobilePerAddress = 128, clock = stationTime,
 } = {}) {
   let cues;
   let worker;
@@ -359,7 +359,10 @@ export function createBroadcastSync(input = 'http://127.0.0.1:8018/studio.ogg', 
 
   function manifest() {
     const first = blocks.keys().next().value ?? 0;
-    return { serverMs: clock(), generation, epoch, first, last: latest, tracks: cues?.window(first, latest) ?? [] };
+    const tracks = cues?.window(first, latest) ?? [];
+    // The operator can change the displayed source without marking a new track.
+    for (const track of tracks) if (track.studio) track.studioSource = getStudioSource?.();
+    return { serverMs: clock(), generation, epoch, first, last: latest, tracks };
   }
 
   function serve(request, response, path, { monitor = false, address, probe = false } = {}) {

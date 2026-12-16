@@ -359,16 +359,12 @@ const playwright = await import(process.env.L8NITE_PLAYWRIGHT || 'playwright').c
   throw error;
 });
 
-test('two open Playlist tabs retain conflicting drafts and refresh external source changes', {
-  skip: playwright ? false : 'requires Playwright and Chrome',
-}, async t => {
-  const { radio, library, playlists, commands, makeWorker } = await fixture(t);
+async function playlistBrowser(t, { library, playlists }, pendingOnce = false) {
   const browser = await playwright.chromium.launch({ channel: 'chrome', args: ['--mute-audio'] });
   t.after(() => browser.close());
   const context = await browser.newContext();
   const dashboard = await readFile(new URL('../admin/dashboard.html', import.meta.url), 'utf8');
   const modules = new Set(['studio-pages.js', 'playlists.js', 'transmit-api.js', 'pagination.js', 'track-search.js']);
-  let pendingOnce = true;
   await context.route('http://station.test/**', async route => {
     const request = route.request();
     const path = new URL(request.url()).pathname;
@@ -394,6 +390,54 @@ test('two open Playlist tabs retain conflicting drafts and refresh external sour
       return route.fulfill({ status: error.status || 500, json: { error: error.message } });
     }
   });
+  return context;
+}
+
+test('Recently added sorts the full picker before paging without changing the search or play order', {
+  skip: playwright ? false : 'requires Playwright and Chrome',
+}, async t => {
+  const station = await fixture(t);
+  for (let i = 1; i <= 7; i++) {
+    const track = await libraryTrack(station.directory, 'record-' + i + '.flac');
+    const date = new Date(Date.UTC(2026, 11, i)).toISOString();
+    station.library.push({ ...track, artist: i === 7 ? 'Elsewhere' : 'Midnight', title: 'Song ' + i,
+      addedAt: i === 6 ? undefined : date, modifiedAt: i === 6 ? date : '2020-01-01T00:00:00Z' });
+  }
+  const context = await playlistBrowser(t, station);
+  const page = await context.newPage();
+  page.setDefaultTimeout(5000);
+  await page.goto('http://station.test/transmit#playlist');
+  await page.getByRole('button', { name: 'Edit Night rotation' }).click();
+  const search = page.locator('[data-playlist-search]');
+  const recent = page.getByRole('button', { name: 'Recently added' });
+  const picker = page.locator('[data-playlist-library]');
+  const pager = page.locator('[data-picker-pager]');
+  const order = page.locator('[data-playlist-order]');
+  await search.fill('midnight');
+  await pager.getByText('Next').click();
+  await recent.click();
+  assert.equal(await recent.getAttribute('aria-pressed'), 'true');
+  assert.equal(await search.inputValue(), 'midnight');
+  assert.equal(await pager.locator('span').textContent(), 'Page 1 of 2');
+  assert.match(await picker.locator('li').first().textContent(), /^Song 6.*Added /);
+  await picker.getByRole('button', { name: /Add Song 6/ }).click();
+  assert.equal(await picker.getByRole('button', { name: /Add Song 6/ }).isDisabled(), true);
+  await search.fill('');
+  assert.match(await picker.locator('li').first().textContent(), /^Song 7/);
+  await pager.getByText('Next').click();
+  assert.match(await picker.locator('li').last().textContent(), /^night-bus/);
+  await recent.click();
+  assert.equal(await recent.getAttribute('aria-pressed'), 'false');
+  assert.match(await picker.locator('li').first().textContent(), /^night-bus/);
+  assert.deepEqual(await order.locator('li').allTextContents(), ['1. night-bus', '2. Song 6Midnight']);
+});
+
+test('two open Playlist tabs retain conflicting drafts and refresh external source changes', {
+  skip: playwright ? false : 'requires Playwright and Chrome',
+}, async t => {
+  const station = await fixture(t);
+  const { radio, playlists, commands, makeWorker } = station;
+  const context = await playlistBrowser(t, station, true);
   async function openDraft(name) {
     const page = await context.newPage();
     await page.clock.install();

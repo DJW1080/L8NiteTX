@@ -1,7 +1,7 @@
 import { confirmOperation, transmitRequest } from './transmit-api.js?v=studio-guard';
-import { refreshStatus } from './transmit.js?v=mobile-sync-9';
+import { refreshStatus } from './transmit.js?v=studio-source';
 import { createPager } from './pagination.js';
-import { displayTrack, findTracks } from './track-search.js';
+import { byAdded, displayTrack, findTracks } from './track-search.js?v=recent';
 
 const newButton = document.querySelector('[data-new-playlist]');
 const repeat = document.querySelector('[data-playlist-repeat]');
@@ -26,6 +26,20 @@ const playlistPager = createPager(document.querySelector('[data-playlist-pager]'
 const pickerNav = document.querySelector('[data-picker-pager]');
 const pickerPager = createPager(pickerNav, renderLibraryPicker, 5);
 const orderPager = createPager(document.querySelector('[data-order-pager]'), renderOrder, 5);
+const addedDate = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium' });
+const recentButton = button('Recently added', () => {
+  const enabled = recentButton.getAttribute('aria-pressed') !== 'true';
+  recentButton.setAttribute('aria-pressed', String(enabled));
+  recentButton.className = enabled ? 'button primary' : 'button secondary';
+  pickerPager.reset();
+  renderLibraryPicker();
+});
+recentButton.setAttribute('aria-pressed', 'false');
+recentButton.title = 'Show the newest library tracks first';
+const searchTools = document.createElement('div');
+searchTools.className = 'playlist-search-tools';
+search.before(searchTools);
+searchTools.append(search, recentButton);
 
 const maxTracks = 100;
 const icons = {
@@ -47,6 +61,7 @@ let refreshing = false;
 let editorRequest;
 let metadataTimer;
 let library = [];
+let recentLibrary;
 let draft = [];
 const switchPath = 'playlists/activate';
 const switchStorage = 'playlist-switch:' + location.pathname;
@@ -299,7 +314,7 @@ function showEditorError(message = '') {
   editorError.hidden = !message;
 }
 
-function draftRow(track, actions, position) {
+function draftRow(track, actions, { position, showAdded } = {}) {
   const row = document.createElement('li');
   row.className = 'playlist-pick-row';
   const title = document.createElement('span');
@@ -313,6 +328,13 @@ function draftRow(track, actions, position) {
     tags.textContent = detail;
     title.append(tags);
   }
+  if (showAdded && Number.isFinite(track.addedTime)) {
+    const added = document.createElement('time');
+    added.dateTime = new Date(track.addedTime).toISOString();
+    added.className = 'library-track-details';
+    added.textContent = 'Added ' + addedDate.format(track.addedTime);
+    title.append(added);
+  }
   actions.forEach((button, index) => { button.dataset.trackAction = track.id + '-' + (position ? 'order' : 'pick') + '-' + index; });
   const tools = document.createElement('div');
   tools.className = 'playlist-pick-actions';
@@ -324,7 +346,10 @@ function draftRow(track, actions, position) {
 function renderLibraryPicker() {
   const query = search.value.trim();
   const selected = new Set(draft.map((track) => track.id));
-  const matches = findTracks(library, query);
+  const recent = recentButton.getAttribute('aria-pressed') === 'true';
+  // Keep the original file order and sort only once per library snapshot.
+  if (recent && !recentLibrary) recentLibrary = [...library].sort(byAdded);
+  const matches = findTracks(recent ? recentLibrary : library, query);
   const rows = pickerPager.slice(matches).map((track, index) => {
     const add = iconButton('add', `Add ${track.title} (${track.name})`, () => {
       draft.push(track);
@@ -335,7 +360,7 @@ function renderLibraryPicker() {
       (later.find((candidate) => !candidate.disabled) || nextPage || search).focus();
     });
     add.disabled = saving || selected.has(track.id) || draft.length >= maxTracks;
-    return draftRow(track, [add]);
+    return draftRow(track, [add], { showAdded: recent });
   });
   const message = loadingLibrary ? 'Loading tracks…' : query ? 'No matching tracks.' : 'Upload tracks in the music library first.';
   libraryList.replaceChildren(...(rows.length ? rows : [emptyRow(message)]));
@@ -364,7 +389,7 @@ function renderOrder() {
     up.disabled = saving || index === 0;
     down.disabled = saving || index === draft.length - 1;
     remove.disabled = saving;
-    return draftRow(track, [up, down, remove], index + 1);
+    return draftRow(track, [up, down, remove], { position: index + 1 });
   });
   orderedList.start = orderPager.offset + 1;
   orderedList.replaceChildren(...(rows.length ? rows : [emptyRow('Add tracks to set the broadcast order.')]));
@@ -389,6 +414,7 @@ function openEditor(playlist) {
   conflict.hidden = true;
   draft = [...(playlist?.tracks ?? [])];
   library = [];
+  recentLibrary = undefined;
   loadingLibrary = true;
   editorTitle.textContent = playlist ? 'Edit playlist' : 'New playlist';
   form.elements.name.value = playlist?.name ?? '';
@@ -406,6 +432,7 @@ async function loadEditorTracks(opening) {
     const result = await transmitRequest('library');
     if (editorRequest !== opening || !editor.open) return;
     library = result.tracks.map(displayTrack);
+    recentLibrary = undefined;
     const byId = new Map(library.map(track => [track.id, track]));
     draft = draft.map(track => byId.get(track.id) ?? track);
     loadingLibrary = false;

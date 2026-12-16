@@ -19,11 +19,11 @@
   <link rel="stylesheet" href="./assets/air-light.css?v=mobile-uptime">
   <link rel="stylesheet" href="./assets/console-theme.css?v=spectrum-palettes">
   <link rel="stylesheet" href="./assets/spectrum.css?v=spectrum-palettes">
-  <link rel="stylesheet" href="./assets/listener-console.css?v=heading-icons">
+  <link rel="stylesheet" href="./assets/listener-console.css?v=studio-source">
   <script src="./assets/theme.js?v=fullscreen-theme"></script>
   <script type="module" src="./assets/listener-nav.js?v=header-history"></script>
   <script type="module" src="./assets/spectrum-fullscreen.js?v=fullscreen-theme"></script>
-  <script type="module" src="./radio.js?v=eq-1"></script>
+  <script type="module" src="./radio.js?v=studio-source"></script>
 </head>
 <body>
   <a class="skip-link" href="#listen">Skip to the player</a>
@@ -69,16 +69,17 @@
         <div class="receiver-screen">
           <div class="player-track-text">
             <div aria-live="polite" aria-atomic="true">
-              <h3 data-now-title>Late-night radio</h3>
+              <h3 data-now-title>L8Nite Radio</h3>
               <p class="track-artist" data-now-artist></p>
             </div>
             <p class="player-caption" data-playback-caption hidden>Press play to tune in</p>
           </div>
           <div class="player-cover" aria-hidden="true">
-            <img src="./assets/station-cover.jpg" alt="" width="310" height="310">
+            <img data-station-cover src="./assets/moonlit-tower.webp" alt="" width="310" height="310">
             <img data-now-artwork alt="" width="310" height="310" hidden>
           </div>
           <div class="player-meter">
+            <span class="studio-source-label" data-studio-label hidden></span>
             <div class="player-timing" data-track-timing hidden>
               <progress data-track-progress aria-label="Track progress" value="0" max="1" hidden></progress>
               <div class="player-times" role="timer" aria-label="Track timing">

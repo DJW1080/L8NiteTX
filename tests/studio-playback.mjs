@@ -512,6 +512,57 @@ async function sessionFixture(t) {
   return { session, page, url: new URL('/transmit', page.url()).href };
 }
 
+test('studio source saves independently of PC input and restores the last choice on failure', options, async t => {
+  const { session, page, url } = await sessionFixture(t);
+  session.status = { studioSource: 'vinyl', lineInAvailable: false, transmitter: 'disabled', state: 'off-air' };
+  let releaseStatus;
+  const ready = new Promise(resolve => { releaseStatus = resolve; });
+  await page.route('**/transmit/status', async route => { await ready; await route.continue(); }, { times: 1 });
+  const saves = [];
+  await page.route('**/transmit/studio-source', route => {
+    const request = route.request();
+    const data = request.postDataJSON();
+    saves.push([request.method(), data]);
+    if (data.studioSource === 'cd') return route.fulfill({ status: 503, json: { error: 'Save failed' } });
+    session.status.studioSource = data.studioSource;
+    return route.fulfill({ json: data });
+  });
+  await page.goto(url);
+  const picker = page.locator('[data-studio-source]');
+  assert.ok(await picker.isDisabled());
+  releaseStatus();
+  const selected = value => page.waitForFunction(expected => {
+    const el = document.querySelector('[data-studio-source]');
+    return !el.disabled && el.value === expected;
+  }, value);
+  await selected('vinyl');
+  assert.ok(await page.locator('[data-pc-detect]').isDisabled());
+  const choices = await picker.evaluate(el => [...el.options].map(option => option.value).sort());
+  assert.deepEqual(choices, ['aux', 'cd', 'other', 'tape', 'vinyl']);
+  const saved = page.waitForResponse('**/transmit/studio-source');
+  await picker.selectOption('tape');
+  await saved;
+  await selected('tape');
+
+  Object.assign(session.status, { lineInAvailable: true, transmitter: 'enabled', state: 'on-air' });
+  await page.reload();
+  await selected('tape');
+  await simulateDevices(page);
+  await page.locator('[data-pc-detect]').click();
+  await page.locator('[data-pc-device]').selectOption('A');
+  const nextFrame = () => page.waitForRequest(req => req.method() === 'PUT' && req.url().endsWith('/line-in'));
+  const started = nextFrame();
+  await page.locator('[data-pc-take]').click();
+  await started;
+  await picker.selectOption('cd');
+  await selected('tape');
+  await nextFrame();
+  assert.deepEqual(saves, [['PUT', { studioSource: 'tape' }], ['PUT', { studioSource: 'cd' }]]);
+  assert.deepEqual(session.releases, []);
+  assert.equal(await page.evaluate(() => tracks[0].readyState), 'live');
+  await page.locator('[data-pc-stop]').click();
+});
+
 for (const hash of ['', '#transmit', '#library']) {
   test('parallel 401s release both browser inputs and reload /transmit' + hash + ' once', options, async t => {
     const { session, page, url } = await sessionFixture(t);

@@ -81,10 +81,7 @@ test('a delayed artwork reply for a replaced cue cannot overwrite its new cover'
   assert.equal(journal.window(0, 0)[0].artworkUrl, '/new.jpg');
 });
 
-test('an untagged recording has the same public name in idle, audible and recent track views', async t => {
-  const dir = await directoryFor(t);
-  const path = join(dir, 'private-library', 'Northbound - Night Drive.flac');
-  const value = { path, title: '  ', artist: null, elapsed: 2, duration: 120 };
+async function transmitterTiming(t, dir, value) {
   const socket = createServer(conn => conn.once('data', bytes => {
     assert.equal(bytes.toString(), 'tx.now\n');
     conn.end(JSON.stringify(value) + '\nEND\n');
@@ -93,14 +90,94 @@ test('an untagged recording has the same public name in idle, audible and recent
   socket.listen(socketPath);
   await once(socket, 'listening');
   t.after(() => new Promise(resolve => socket.close(resolve)));
-  const ops = createOperations({ libraryPath: join(dir, 'music'), controlSocket: socketPath });
+  return createOperations({ libraryPath: join(dir, 'music'), controlSocket: socketPath }).trackTiming;
+}
+
+test('an untitled studio input reports its source and elapsed time without inventing a track', async t => {
+  const dir = await directoryFor(t);
+  const value = { studio: true, path: null, title: null, artist: null, elapsed: 65, duration: null };
+  const trackTiming = await transmitterTiming(t, dir, value);
+  const origin = await station(t, dir, { trackTiming });
+  const idle = await (await fetch(origin + '/radio-now-playing')).json();
+  assert.equal(idle.studio, true);
+  assert.equal(idle.studioSource, 'vinyl');
+  assert.equal(idle.title, null);
+  assert.equal(idle.artist, null);
+  assert.equal(idle.artworkUrl, null);
+  assert.ok(idle.trackTiming.elapsed >= value.elapsed);
+  assert.equal(idle.trackTiming.duration, null);
+  const recent = createPlayHistory({ directory: dir });
+  await recent.observeJournal({ session: 1700000000, zero: 0, closedAt: 1700000065, cues: [{ sample: 0, ...value }] });
+  assert.deepEqual(await recent.get(), []);
+});
+
+test('only a same-origin operator can persist a studio source and update the cached public display', async t => {
+  const dir = await directoryFor(t);
+  const password = 'local-fixture-password';
+  await saveCredentials(join(dir, 'account.json'), await createCredentials('fixture', password));
+  let studio = false;
+  const operations = {
+    trackTiming: async () => ({ title: null, studio, elapsed: 65 }),
+    status: async () => ({ transmitter: 'enabled', source: studio ? 'studio' : 'rotation' }),
+  };
+  const origin = await station(t, dir, operations);
+  const login = await fetch(origin + '/transmit/login', { method: 'POST', headers: { origin },
+    body: new URLSearchParams({ username: 'fixture', password }), redirect: 'manual' });
+  const cookie = login.headers.get('set-cookie').split(';')[0];
+  const status = async () => (await fetch(origin + '/transmit/status', { headers: { cookie } })).json();
+  const now = async origin => (await fetch(origin + '/radio-now-playing')).json();
+  const save = (studioSource, headers = {}) => fetch(origin + '/transmit/studio-source', {
+    method: 'PUT', headers: { 'content-type': 'application/json', cookie, origin, ...headers },
+    body: JSON.stringify({ studioSource }),
+  });
+  assert.equal((await status()).studioSource, 'vinyl');
+  assert.equal((await save('cd', { cookie: '' })).status, 401);
+  assert.equal((await save('cd', { origin: 'https://outside.example' })).status, 403);
+  for (const source of [null, 'custom', ['tape'], 'Vinyl', '__proto__']) {
+    assert.equal((await save(source)).status, 400);
+  }
+  assert.equal((await save('cd')).status, 200);
+  assert.equal((await status()).studioSource, 'cd');
+  studio = true;
+  assert.equal((await now(origin)).studioSource, 'cd');
+  for (const studioSource of ['aux', 'other', 'vinyl', 'tape']) {
+    const response = await save(studioSource);
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), { studioSource });
+    assert.equal((await now(origin)).studioSource, studioSource);
+  }
+  assert.equal((await status()).studioSource, 'tape');
+  assert.equal((await now(await station(t, dir, operations))).studioSource, 'tape');
+});
+
+test('missing metadata alone never identifies a studio input', async t => {
+  const dir = await directoryFor(t);
+  const value = { title: null, artist: null, path: null, duration: null, elapsed: 12 };
+  const trackTiming = await transmitterTiming(t, dir, value);
+  const origin = await station(t, dir, { trackTiming });
+  const idle = await (await fetch(origin + '/radio-now-playing')).json();
+  assert.equal(Object.hasOwn(idle, 'studio'), false);
+  assert.equal(Object.hasOwn(idle, 'studioSource'), false);
+  assert.equal(idle.trackTiming, null);
+  const cue = { sample: 0, ...value };
+  const journal = createBroadcastCues(async () => ({ session: 1, zero: 0, cues: [cue] }));
+  journal.anchor(0);
+  await journal.refresh();
+  assert.equal(Object.hasOwn(journal.window(0, 1)[0], 'studio'), false);
+});
+
+test('an untagged recording has the same public name in idle, audible and recent track views', async t => {
+  const dir = await directoryFor(t);
+  const path = join(dir, 'private-library', 'Northbound - Night Drive.flac');
+  const value = { path, title: '  ', artist: null, elapsed: 2, duration: 120, studio: false };
+  const trackTiming = await transmitterTiming(t, dir, value);
   const raw = { session: 1700000000, zero: 0, cues: [{ sample: 0, ...value }] };
   const journal = createBroadcastCues(async () => raw);
   journal.anchor(0);
   await journal.refresh();
   const recent = createPlayHistory({ directory: dir });
   await recent.observeJournal({ ...raw, closedAt: raw.session + 120 });
-  const origin = await station(t, dir, { trackTiming: ops.trackTiming });
+  const origin = await station(t, dir, { trackTiming });
   const idle = await (await fetch(origin + '/radio-now-playing')).json();
   const audible = trackAtSample(journal.window(0, 2), 44100).track;
   const { recentlyPlayed: [ended] } = await (await fetch(origin + '/radio-program')).json();
@@ -109,6 +186,8 @@ test('an untagged recording has the same public name in idle, audible and recent
     assert.equal(view.artist, 'Northbound');
     assert.doesNotMatch(JSON.stringify(view), /private-library|\.flac|fixture\.sock/);
     assert.equal(Object.hasOwn(view, 'path'), false);
+    assert.equal(Object.hasOwn(view, 'studio'), false);
+    assert.equal(Object.hasOwn(view, 'studioSource'), false);
   }
   assert.deepEqual(trackMetadata(null, null, 'C:\\Music\\Echo.wav'), { title: 'Echo', artist: null });
   assert.deepEqual(trackMetadata(' Tagged ', 'Artist', path), { title: 'Tagged', artist: 'Artist' });

@@ -97,7 +97,7 @@ PYSQL
     elif [[ -f "$config/srv-hostname" ]]; then
         settings=/srv/l8nitetx/public/station.json
     fi
-    studio_files=("$library/admin/schedule.json" "$library/playlists/"{saved,active,scheduled,switches}.json "$settings")
+    studio_files=("$library/admin/"{schedule,studio-source}.json "$library/playlists/"{saved,active,scheduled,switches}.json "$settings")
     studio_revision() {
         local file
         for file in "${studio_files[@]}"; do
@@ -113,7 +113,7 @@ PYSQL
     for attempt in 1 2 3; do
         before=$(studio_revision) || continue
         paths=("${fixed_paths[@]}")
-        add "$library/admin/schedule.json" "$library/playlists" "$settings"
+        add "$library/admin/"{schedule,studio-source}.json "$library/playlists" "$settings"
         add /srv/l8nitetx/{public,html}/station.json /var/www/l8nite-tx/station.json
         if ! printf '%s\0' "${paths[@]}" | sort -zu | tar -czf "$archive" \
                 --exclude="${library#/}/playlists/playout" --exclude="${library#/}/playlists/.write-*.tmp" \

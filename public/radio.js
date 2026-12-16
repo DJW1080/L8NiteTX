@@ -1,13 +1,14 @@
 import { recordPageOpen } from './assets/visit.js';
 import { mountPlayerBalance } from './assets/player-balance.js?v=eq-1';
 import { mountTrackArtwork } from './assets/track-artwork.js';
+import { studioDisplay, studioTitle } from './assets/studio-sources.js';
 import { playbackDiagnostics, playbackFailure } from './assets/playback-diagnostics.js?v=apple-recovery';
 import { createStationClock, formatTrackTime, formatUptime } from "./assets/radio-clock.js";
 import { followNativeClock, startBroadcastSync } from "./assets/broadcast-sync.js?v=apple-recovery";
 import { mountListenerSpectrum } from "./assets/listener-spectrum.js?v=audio-recovery";
 import { mountSchedule } from "./assets/schedule.js?v=visible-zone";
 
-const STATION_FALLBACK = "Late-night radio";
+const STATION_FALLBACK = "L8Nite Radio";
 const STATION_COVER = "./assets/station-cover.jpg";
 const ARTWORK_FILENAME = /^[a-f0-9]{64}\.jpg$/;
 const HISTORY_LIMIT = 10;
@@ -154,6 +155,9 @@ function createPlayer() {
   const uptimeValue = uptime.querySelector("[data-uptime-value]");
   const playbackFeedback = document.querySelector("[data-message]");
   const playbackCaption = document.querySelector("[data-playback-caption]");
+  const stationImage = document.querySelector("[data-station-cover]");
+  const stationCover = stationImage.getAttribute("src");
+  const studioLabel = document.querySelector("[data-studio-label]");
   const showArtwork = mountTrackArtwork(document.querySelector("[data-now-artwork]"));
   const scheduleZone = document.querySelector("[data-schedule-zone]");
   const aboutZone = document.querySelector("[data-about-zone]");
@@ -211,6 +215,7 @@ function createPlayer() {
   let muted = false;
   let observedTrack;
   let displayedTrack;
+  let displayedSource = null;
   let displayedArtwork;
   let streamStartedAt = null;
   let broadcastStartedAt = null;
@@ -376,7 +381,14 @@ function createPlayer() {
 
   function showTrack(track = null) {
     displayedTrack = track;
-    setText(titles, track?.title || STATION_FALLBACK);
+    const source = track?.studio === true ? studioDisplay(track.studioSource) : null;
+    if (source !== displayedSource) {
+      displayedSource = source;
+      stationImage.src = source?.cover ?? stationCover;
+      studioLabel.textContent = source?.label ?? "";
+      studioLabel.hidden = !source;
+    }
+    setText(titles, track?.title || (source ? studioTitle : STATION_FALLBACK));
     setText(artists, track?.artist || "");
     if (displayedArtwork !== track?.artworkUrl) {
       displayedArtwork = track?.artworkUrl;
@@ -407,12 +419,19 @@ function createPlayer() {
     }
     renderUptime();
     if (signal !== "live") return;
-    const hasMetadata = typeof metadata?.title === "string" && metadata.title.trim();
-    const current = hasMetadata ? { title: metadata.title, artist: metadata.artist || "" } : track;
+    // Line-in carries a source and elapsed time even when it has no song tags.
+    const title = typeof metadata?.title === "string" ? metadata.title.trim() : "";
+    const studio = metadata?.studio === true;
+    const hasMetadata = studio || Boolean(title);
+    const current = hasMetadata ? { title, artist: metadata.artist || "" } : track;
     if (current?.title !== observedTrack?.title || current?.artist !== observedTrack?.artist) {
       rememberLastTrack(current);
     }
-    if (observedTrack) observedTrack.artworkUrl = hasMetadata ? stationArtworkPath(metadata.artworkUrl) : null;
+    if (observedTrack) {
+      observedTrack.studio = studio;
+      observedTrack.studioSource = studio ? metadata.studioSource : null;
+      observedTrack.artworkUrl = hasMetadata ? stationArtworkPath(metadata.artworkUrl) : null;
+    }
     syncTrackTiming(hasMetadata ? metadata.trackTiming : null, transitMs);
   }
 
@@ -589,7 +608,7 @@ function createPlayer() {
   }
 
   function rememberLastTrack(track) {
-    if (observedTrack) {
+    if (observedTrack?.title) {
       liveHistory.unshift({ ...observedTrack, endedAt: stationClock.now() });
       liveHistory.length = Math.min(liveHistory.length, HISTORY_LIMIT);
       if (historySignature === undefined) showHistory(liveHistory);

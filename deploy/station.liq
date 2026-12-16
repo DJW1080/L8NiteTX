@@ -256,7 +256,7 @@ def capture_cue() =
     studio = live.is_ready()
     current = if studio then live else current_automatic_source() end
     length = current.duration()
-    entry = {sample=sample_count(studio_mix.elapsed()) - sample_count(radio.elapsed()),
+    entry = {sample=sample_count(studio_mix.elapsed()) - sample_count(radio.elapsed()), studio=studio,
              title=track_tag("title", tags), artist=track_tag("artist", tags),
              path=if studio then null() else track_tag("filename", tags) end,
              duration=if length > 0. and length < infinity then null(length) else null() end}
@@ -467,7 +467,8 @@ def now_playing_time(_) =
       else
         current_track_identity(automatic, track)
       end
-      json.stringify({elapsed=elapsed, duration=duration, path=identity.path, title=identity.title, artist=identity.artist})
+      json.stringify({elapsed=elapsed, duration=duration, studio=studio,
+                      path=identity.path, title=identity.title, artist=identity.artist})
     else
       "null"
     end

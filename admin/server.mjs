@@ -14,6 +14,7 @@ import { createOperations, OperationError, readOperationJson } from './operation
 import { createListenerTelemetry } from './listener-telemetry.mjs';
 import { createPlayHistory } from './play-history.mjs';
 import { createBroadcastSync } from './broadcast-sync.mjs';
+import { createStudioSource } from './studio-source.mjs';
 import { trackMetadata } from './broadcast-cues.mjs';
 import { createProgramSchedule, maxScheduleBytes } from './program-schedule.mjs';
 import { createPlaylistScheduler } from './playlist-scheduler.mjs';
@@ -25,7 +26,7 @@ const base = '/transmit';
 const adminSocket = '/run/l8nite-admin/proxy/http.sock';
 const routes = new Map([[base, 'GET'], [`${base}/`, 'GET'], [`${base}/status`, 'GET'], [`${base}/telemetry`, 'GET'], [`${base}/visitors`, 'GET'],
   [`${base}/spectrum`, 'GET'], [`${base}/microphone`, 'POST, PUT, DELETE'], [`${base}/line-in`, 'POST, PUT, DELETE'], [`${base}/login`, 'POST'], [`${base}/logout`, 'POST'], [`${base}/library`, 'GET'],
-  [`${base}/library/upload`, 'POST'], [`${base}/control`, 'POST'], [`${base}/account/password`, 'POST'],
+  [`${base}/studio-source`, 'PUT'], [`${base}/library/upload`, 'POST'], [`${base}/control`, 'POST'], [`${base}/account/password`, 'POST'],
   [`${base}/playlists`, 'GET, HEAD, POST'], [`${base}/playlists/activate`, 'GET, HEAD, POST'], [`${base}/playlists/repeat`, 'POST'],
   [`${base}/playlists/choices`, 'GET, HEAD'], [`${base}/schedule`, 'GET, HEAD, PUT'], [`${base}/history`, 'GET']]);
 const trackPath = /^\/transmit\/library\/([a-f0-9]{64})$/;
@@ -267,8 +268,10 @@ export function createAdminHandler({
     lineIn.close(owner);
   }
   const stationBase = stationBasePath(basePath);
+  const studioSource = createStudioSource(programDirectory);
   const serveSync = createBroadcastSync(syncInput, {
     readCues: operations.broadcastCues,
+    getStudioSource: studioSource.get,
     artworkFor: async path => {
       const url = await operations.artwork?.forTrack(path);
       return artworkPath.test(url) ? `${stationBase}${url}` : null;
@@ -349,8 +352,9 @@ export function createAdminHandler({
     const current = await Promise.resolve().then(() => operations.trackTiming?.()).catch(() => null);
     const track = current?.title && !status.title ? trackMetadata(current.title, current.artist) : {};
     const programme = { ...status, ...track };
+    const untitledStudio = current?.studio === true && !current.title && !programme.title;
     // Anchor the transmitter reading before concurrent station reads or cover extraction can delay the reply.
-    const trackTiming = trackMatchesStatus(programme, current) ? sampleTrackTiming(current) : null;
+    const trackTiming = untitledStudio || trackMatchesStatus(programme, current) ? sampleTrackTiming(current) : null;
     return { status: programme, current, trackTiming };
   }
 
@@ -453,6 +457,7 @@ export function createAdminHandler({
         const artworkUrl = await artworkFor(status, current).catch(() => null);
         return {
           title: status.title ?? null, artist: status.artist ?? null, artworkUrl,
+          ...(current?.studio === true && { studio: true }),
           startedAt: status.startedAt ?? null, broadcastStartedAt, trackTiming,
         };
       })()
@@ -697,7 +702,8 @@ export function createAdminHandler({
         sendJson(response, 405, { error: 'Method not allowed.' });
       } else if (path === '/radio-now-playing') {
         const track = await readPublicTrack();
-        sendJson(response, 200, { ...track, trackTiming: projectedTrackTiming(track.trackTiming), clock: clockSample() });
+        sendJson(response, 200, { ...track, ...(track.studio && { studioSource: studioSource.get() }),
+          trackTiming: projectedTrackTiming(track.trackTiming), clock: clockSample() });
       } else if (path === '/radio-program') {
         const [published, history] = await Promise.allSettled([schedule.get(), recentTracks()]);
         const { timeZone, entries } = published.value ?? {};
@@ -733,6 +739,7 @@ export function createAdminHandler({
     const trackId = trackPath.exec(path)?.[1];
     const playlistId = playlistPath.exec(path)?.[1];
     const isStatus = path === `${base}/status`;
+    const isStudioSource = path === `${base}/studio-source`;
     const isVisitors = path === `${base}/visitors`;
     const isTelemetry = path === `${base}/telemetry`;
     const input = path === `${base}/line-in` ? lineIn : path === `${base}/microphone` ? microphone : null;
@@ -744,7 +751,8 @@ export function createAdminHandler({
     const isHistory = path === `${base}/history`;
     const isSpectrum = path === `${base}/spectrum`;
     const isMonitor = monitorPath.test(path);
-    const isApi = isMonitor || isVisitors || input || isStatus || isTelemetry || isControl || isLibrary || isPlaylists || isPassword || isSchedule || isHistory || isSpectrum;
+    const isApi = isMonitor || isVisitors || input || isStatus || isStudioSource || isTelemetry || isControl ||
+      isLibrary || isPlaylists || isPassword || isSchedule || isHistory || isSpectrum;
     try {
       const socketAddress = request.socket.remoteAddress;
       const https = request.socket.encrypted || (trustedProxy && request.headers['x-forwarded-proto'] === 'https');
@@ -825,6 +833,9 @@ export function createAdminHandler({
             sendJson(response, 200, { ok: true });
           } else if (isPassword) {
             await changePassword(request, response, record, token);
+          } else if (isStudioSource) {
+            const selection = await readOperationJson(request, 1024);
+            sendJson(response, 200, await studioSource.save(selection?.studioSource));
           } else if (isStatus) {
             const [{ status: data, current, trackTiming }, transmitter, sessionStart, masterLevel] = await Promise.all([
               readProgramme(), operations.status(), readSessionStart(), operations.masterLevel?.(),
@@ -832,6 +843,7 @@ export function createAdminHandler({
             const artworkUrl = await artworkFor(data, current);
             sendJson(response, 200, {
               ...data, ...transmitter, microphoneAvailable: microphone.configured, lineInAvailable: lineIn.configured,
+              studioSource: studioSource.get(),
               masterLevel: masterLevel ?? null, sessionExpiresAt: session.expires,
               trackTiming: projectedTrackTiming(trackTiming), artworkUrl, broadcastStartedAt: resolveBroadcastStart(data, sessionStart),
               clock: clockSample(),

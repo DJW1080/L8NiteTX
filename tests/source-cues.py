@@ -130,13 +130,16 @@ class SourceCues(unittest.TestCase):
                     self.assertEqual(json.loads(command('tx.selection'))['id'], original['id'])
                     beta = handover('Beta', alpha)
                     self.assertEqual(beta['sample'] - alpha['sample'], 48533)
+                    self.assertFalse(beta['studio'])
 
                     with subprocess.Popen(['ffmpeg', '-v', 'error', '-nostdin', '-re', '-f', 'lavfi', '-i',
                             'sine=r=44100', '-c:a', 'libmp3lame', '-content_type', 'audio/mpeg',
                             '-f', 'mp3', f'icecast://source:test@127.0.0.1:{harbor_port}/studio'],
                             stdin=subprocess.DEVNULL, stderr=log) as dj:
                         try:
-                            snapshot(lambda rows: rows and rows[0]['path'] is None and rows[0]['title'] is None, 12)
+                            live = snapshot(lambda rows: rows and rows[0]['path'] is None and rows[0]['title'] is None, 12)
+                            self.assertTrue(live['cues'][0]['studio'])
+                            self.assertTrue(json.loads(command('tx.now'))['studio'])
                             def set_title(title):
                                 uri = f'http://127.0.0.1:{harbor_port}/admin/metadata?mount=/studio&mode=updinfo&song={title}'
                                 auth = base64.b64encode(b'source:test').decode()
@@ -144,6 +147,7 @@ class SourceCues(unittest.TestCase):
                                     self.assertEqual(reply.status, 200)
                                 return snapshot(lambda rows: rows and rows[0]['title'] == title, 10)
                             one = set_title('DJ-One')['cues'][0]
+                            self.assertTrue(one['studio'])
                             time.sleep(.3)
                             two = set_title('DJ-Two')['cues']
                             self.assertGreater(two[0]['sample'], one['sample'])

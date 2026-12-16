@@ -7,6 +7,7 @@ import { mountListenerSpectrum } from './listener-spectrum.js?v=retained-peaks';
 import { checkSession, confirmOperation, transmitRequest } from './transmit-api.js?v=studio-guard';
 import { createStationClock, formatTrackTime, formatUptime } from './radio-clock.js';
 import { mountTrackArtwork } from './track-artwork.js';
+import { studioSources, studioTitle } from './studio-sources.js';
 
 const refreshButton = document.querySelector('[data-refresh]');
 const stateLabel = document.querySelector('[data-broadcast-state]');
@@ -14,6 +15,10 @@ const stateText = stateLabel.querySelector('[data-broadcast-state-label]');
 const stateDetail = document.querySelector('[data-broadcast-detail]');
 const trackLabel = document.querySelector('[data-track]');
 const artistLabel = document.querySelector('[data-artist]');
+const sourcePicker = document.querySelector('[data-studio-source]');
+const sourcePreview = document.querySelector('[data-source-preview]');
+const sourceFeedback = document.querySelector('[data-source-feedback]');
+const operator = document.documentElement.dataset.studioRole === 'admin';
 const showArtwork = mountTrackArtwork(document.querySelector('[data-track-artwork]'));
 const timingPanel = document.querySelector('[data-track-timing]');
 const progress = document.querySelector('[data-track-progress]');
@@ -49,6 +54,8 @@ let broadcastStartedAt = null;
 let onAir = false;
 let transmitter = 'unavailable';
 let source;
+let savedSource;
+let savingSource = false;
 let attempt = 0;
 const stationClock = createStationClock();
 const showSpectrum = mountListenerSpectrum(document.querySelector('.programme-spectrum'),
@@ -152,11 +159,49 @@ function sameOriginArtwork(value) {
   return null;
 }
 
-function syncTrackArtwork(artworkUrl, album) {
+function syncTrackArtwork(artworkUrl, album, studio) {
   const path = onAir ? sameOriginArtwork(artworkUrl) : null;
   const albumName = typeof album === 'string' ? album.trim() : '';
-  showArtwork(path, albumName ? `Cover art for ${albumName}` : 'Album cover');
+  if (!path && studio) showArtwork(studio.cover, studio.label);
+  else showArtwork(path, albumName ? `Cover art for ${albumName}` : 'Album cover');
 }
+
+for (const [id, { label }] of studioSources) {
+  sourcePicker.add(new Option(id === 'other' ? 'Other (line-in)' : label, id));
+}
+
+function showStudioSource(value) {
+  const choice = studioSources.get(value);
+  if (!choice) return;
+  if (savedSource !== value) sourceFeedback.textContent = '';
+  savedSource = sourcePicker.value = value;
+  sourcePicker.disabled = !operator;
+  if (sourcePreview.getAttribute('src') !== choice.cover) sourcePreview.src = choice.cover;
+  sourcePreview.hidden = false;
+}
+
+sourcePicker.addEventListener('change', async () => {
+  if (sourcePicker.disabled) return;
+  const studioSource = sourcePicker.value;
+  savingSource = sourcePicker.disabled = true;
+  sourceFeedback.textContent = 'Saving…';
+  try {
+    // Finish any earlier status read before saving to avoid restoring a stale choice.
+    const result = await withStatusPaused(() => transmitRequest('studio-source', {
+      method: 'PUT', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ studioSource }),
+    }));
+    if (result.studioSource !== studioSource) throw new Error('The station did not confirm the source.');
+    showStudioSource(result.studioSource);
+    sourceFeedback.textContent = 'Live source saved.';
+  } catch (error) {
+    showStudioSource(savedSource);
+    sourceFeedback.textContent = error.message;
+  } finally {
+    savingSource = false;
+    void refreshStatus();
+  }
+});
 
 const warning = document.querySelector('[data-session-warning]');
 const remaining = document.querySelector('[data-session-remaining]');
@@ -198,6 +243,7 @@ function renderStatus(status, transitMs = 0, requestedAt) {
   showMaster(status.masterLevel, stationClock);
   showMicrophoneAvailability(status);
   showPCSourceStatus(status, requestedAt);
+  if (!savingSource) showStudioSource(status.studioSource);
 
   if (stateLabel.dataset.broadcastState !== state) {
     stateLabel.dataset.broadcastState = state;
@@ -211,9 +257,10 @@ function renderStatus(status, transitMs = 0, requestedAt) {
   else if (!onAir && transmitter === 'enabled') detail = 'Waiting for music or a live encoder.';
   stateDetail.textContent = detail;
 
-  trackLabel.textContent = status.title || '—';
-  artistLabel.textContent = status.artist || '';
-  syncTrackArtwork(status.artworkUrl, status.album);
+  const studio = onAir && source === 'studio' ? studioSources.get(savedSource) : null;
+  trackLabel.textContent = status.title || (studio ? studioTitle : '—');
+  artistLabel.textContent = status.artist || studio?.label || '';
+  syncTrackArtwork(status.artworkUrl, status.album, studio);
   listenersLabel.textContent = Number.isFinite(status.listeners) ? status.listeners.toLocaleString() : '—';
   formatLabel.textContent = onAir ? 'FLAC' : '—';
   syncUptime(status);
