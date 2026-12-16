@@ -18,11 +18,17 @@ Follow the [five-lesson build course](docs/build-course.md) to make a browser au
 
 ## Screenshots
 
-Captured on the [live station](https://l8nitetx.com/) on 14 December 2026.
+Listener views captured on the [live station](https://l8nitetx.com/) on 14 December 2026.
 
 ![L8Nite TX playing live audio with active left and right stereo spectrum meters](docs/screenshots/listener-desktop.webp)
 
 <img src="docs/screenshots/listener-mobile.webp" width="390" alt="L8Nite TX mobile listener playing live audio with active left and right stereo spectrum meters">
+
+### Transmit dashboard
+
+Read-only studio view captured on air on 16 December 2026, with the monitor playing and live levels on the stereo spectrum and programme meters.
+
+![Transmit dashboard on air with active stereo spectrum, programme levels, and monitor playback](docs/screenshots/transmit-dashboard.webp)
 
 ## Install at l8nitetx.com
 
