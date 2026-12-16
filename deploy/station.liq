@@ -64,7 +64,8 @@ end)
 remaining = ref(selection().tracks)
 pending_repeat = ref(-1)
 updating_playlist = ref(false)
-selection_known = ref(true)
+prefetch = ref((null() : request?))
+handover_waiting = ref(false)
 
 def track_exists(path) = file.exists(path) and not file.is_directory(path) end
 
@@ -76,12 +77,16 @@ def next_ordered_track() =
     paths = list.filter(track_exists, remaining())
     wrapping = list.is_empty(paths) and selected.repeat
     paths = if wrapping then list.filter(track_exists, selected.tracks) else paths end
-    if list.is_empty(paths) then
+    # Scanning files can overlap a playlist or repeat change.
+    latest = selection()
+    if updating_playlist() or selected.id != latest.id or selected.revision != latest.revision or
+       selected.repeat != latest.repeat or list.is_empty(paths) then
       null()
     else
       let [first, ...rest] = paths
-      remaining := rest
       track = request.create(first)
+      prefetch := null(track)
+      remaining := rest
       if wrapping then pending_repeat := request.id(track) end
       null(track)
     end
@@ -90,11 +95,13 @@ end
 
 ordered = request.dynamic(id="ordered_playlist", prefetch=1, next_ordered_track)
 
-def ordered_track_started(_) =
+def is_current(rid) =
   current = ordered.current()
-  if null.defined(current) and request.id(null.get(current)) == pending_repeat() then
-    pending_repeat := -1
-  end
+  null.defined(current) and request.id(null.get(current)) == rid
+end
+
+def ordered_track_started(_) =
+  if is_current(pending_repeat()) then pending_repeat := -1 end
 end
 
 # Clear the pending repeat at the track boundary, while current() still identifies this request.
@@ -104,62 +111,58 @@ ordered.on_track(synchronous=true, ordered_track_started)
 ordered.on_track(ordered_track_started)
 %endif
 
-def clear_ordered_queue() =
+# request.dynamic resolves one request outside its queue. On the control
+# thread, let it finish before replacing the queue or cancelling a repeat.
+def fetching() =
+  pending = prefetch()
+  if null.defined(pending) then
+    track = null.get(pending)
+    rid = request.id(track)
+    status = request.status(track)
+    status != "destroyed" and status != "failed" and not is_current(rid) and
+      not list.exists(fun (item) -> request.id(item) == rid, ordered.queue())
+  else false end
+end
+
+def replace_ordered_queue(tracks) =
+  # 2.4 releases the removed entries itself. 2.2 leaves them to the caller.
+  %ifversion >= 2.4
+  ordered.set_queue(tracks)
+  %else
   queued = ordered.queue()
-  ordered.set_queue([])
-  list.iter(request.destroy, queued)
+  ordered.set_queue(tracks)
+  list.iter(fun (item) -> if not is_current(request.id(item)) then request.destroy(item) end, queued)
+  %endif
+  prefetch := null()
 end
 
-def can_apply_playlist(selected) =
-  previous = selection()
-  # Recheck at handover in case a file changed after the studio preflight.
-  # Bound the total probe time and leave the current queue untouched on failure.
-  until_at = time() + 1.
-  def playable(path) =
-    budget = until_at - time()
-    if budget <= 0. or not track_exists(path) then false
+# Prepare the first playable request without disturbing playback. Its owner
+# either transfers it to the ordered source or destroys it on rejection.
+def rec prepare_ordered(paths, until_at) =
+  if list.is_empty(paths) or time() >= until_at then ([], [])
+  else
+    let [first, ...rest] = paths
+    if not track_exists(first) then prepare_ordered(rest, until_at)
     else
-      probe = request.create(path)
-      ready = request.resolve(content_type=ordered, timeout=budget, probe)
-      request.destroy(probe)
-      ready
+      probe = request.create(first)
+      ready = try
+        budget = until_at - time()
+        budget > 0. and request.resolve(content_type=ordered, timeout=budget, probe)
+      catch _ do false end
+      if ready and time() < until_at then ([probe], rest)
+      else
+        request.destroy(probe)
+        prepare_ordered(rest, until_at)
+      end
     end
   end
-  # Library rotation and repeat-only changes do not replace the ordered tracks.
-  selected.id == "" or
-    (selected.id == previous.id and selected.revision == previous.revision) or
-    list.exists(playable, selected.tracks)
-end
-
-def apply_playlist(selected) =
-  previous = selection()
-  changing = selected.id != previous.id or selected.revision != previous.revision
-  # Arm the fallback before changing the source or clearing its prefetched request.
-  if changing and enabled() and publishing() then handover_at := time() end
-  updating_playlist := true
-  selection_known := false
-  selection := selected
-  if changing then
-    clear_ordered_queue()
-    if null.defined(ordered.current()) then ordered.skip() end
-    remaining := selected.tracks
-    pending_repeat := -1
-  elsif previous.repeat and not selected.repeat and pending_repeat() >= 0 then
-    # One request from the next round can already be buffered while the last track is playing.
-    current = ordered.current()
-    if not null.defined(current) or request.id(null.get(current)) != pending_repeat() then
-      clear_ordered_queue()
-      remaining := []
-    end
-    pending_repeat := -1
-  end
-  updating_playlist := false
-  selection_known := true
 end
 
 live_tags = ref([])
 live = input.harbor("studio", port=8005, user="source", password=studio_password, buffer=3.,
                     on_disconnect=fun () -> live_tags := [])
+# Keep the harbor handle before 2.2's metadata wrapper hides its connection.
+studio_input = live
 %ifversion < 2.4
 live = insert_metadata(live)
 %endif
@@ -262,6 +265,11 @@ def cue_metadata(tags) = if not live.is_ready() then cue_changed(tags) end end
 # exact number of samples *after* the mark, even for a mid-frame transition.
 # Observe both counters downstream, after the mix has pulled this same frame.
 def capture_cue() =
+  # A skip behind a DJ takes effect only when rotation is pulled again.
+  if handover_waiting() then
+    handover_at := time()
+    if not live.is_ready() then handover_waiting := false end
+  end
   tags = pending_cue()
   if null.defined(tags) then
     pending_cue := null()
@@ -269,7 +277,20 @@ def capture_cue() =
     studio = live.is_ready()
     current = if studio then live else current_automatic_source() end
     length = current.duration()
-    entry = {sample=sample_count(studio_mix.elapsed()) - sample_count(radio.elapsed()), studio=studio,
+    mark = sample_count(studio_mix.elapsed()) - sample_count(radio.elapsed())
+    # At DJ hand-back the previous song's tail and a new track can share
+    # one frame. If the switch merged their marks, recover the second one
+    # from the request and the number of samples it contributed to the frame.
+    let (tags, mark) =
+      if not studio and list.is_empty(tags) and list.exists(fun (cue) -> cue.studio, list.prefix(1, cues())) then
+        track = current_automatic_source().current()
+        played = sample_count(current.elapsed())
+        size = sample_count(frame.duration())
+        if null.defined(track) and played > 0 and played < size then
+          (request.metadata(null.get(track)), mark + size - played)
+        else (tags, mark) end
+      else (tags, mark) end
+    entry = {sample=mark, studio=studio,
              title=track_tag("title", tags), artist=track_tag("artist", tags),
              path=if studio then null() else track_tag("filename", tags) end,
              duration=if length > 0. and length < infinity then null(length) else null() end}
@@ -292,6 +313,9 @@ def output_connected() =
   # Icecast opens on the first send. Its FLAC encoder starts on the next
   # input frame, so the end of the initiating frame is packet sample zero.
   encoder_zero := sample_count(studio_mix.elapsed())
+  # Keep only the in-progress song, including its true pre-zero start.
+  # The closed session already owns the complete previous journal.
+  cues := list.filter(fun (cue) -> cue.sample <= encoder_zero(), list.prefix(1, cues()))
   encoder_session := time()
   publishing := true
   remember_broadcast_start()
@@ -335,6 +359,18 @@ output.icecast(
   transport
 )
 
+# A talk-over does not replace rotation. A connected source is also live
+# to the operator before it has buffered enough samples to be ready.
+def transmitter_inputs(_) =
+  if null.defined(microphone.connected_client()) or microphone.is_ready() then
+    "microphone"
+  elsif null.defined(studio_input.connected_client()) or live.is_ready() then
+    "studio"
+  else
+    "idle"
+  end
+end
+
 def transmitter_status(_) =
   if not enabled() then
     "stopped"
@@ -347,30 +383,42 @@ def transmitter_status(_) =
   end
 end
 
-def enable_when(allowed) =
+# Stage the persisted start first. The last deadline check is the commit
+# point, before touching the playing request, selection or enabled flag.
+def enable_when(allowed, commit) =
+  stopped = file.exists(off_air)
   was_enabled = enabled()
-  if allowed() then
-    enabled := true
+  def restore() = if stopped and not file.exists(off_air) then file.touch(off_air) end end
+  if not allowed() then "expired"
+  else
     try
-      if file.exists(off_air) then file.remove(off_air) end
-      if publishing() then remember_broadcast_start() end
-      "ok"
+      if stopped then file.remove(off_air) end
+      if file.exists(off_air) then "invalid"
+      elsif not allowed() then
+        restore()
+        "expired"
+      else
+        commit()
+        enabled := true
+        if publishing() then remember_broadcast_start() end
+        "ok"
+      end
     catch err do
       enabled := was_enabled
+      restore()
       error.raise(err)
     end
-  else
-    "selected-expired"
   end
 end
 
 def transmitter_start(_) =
-  enable_when(fun () -> true)
+  enable_when(fun () -> true, fun () -> ())
 end
 
 def transmitter_stop(_) =
   file.touch(off_air)
   enabled := false
+  handover_waiting := false
   handover_at := 0.
   broadcast_started_at := null()
   "ok"
@@ -400,17 +448,74 @@ def sync_library(_) =
   "ok"
 end
 
-def playlist_reload(_) =
-  try
-    selected = read_playlist()
-    if can_apply_playlist(selected) then
-      apply_playlist(selected)
-      "ok"
-    else "invalid" end
-  catch _ do
+def apply_playlist(~start=false, ~allowed=fun () -> true, selected) =
+  previous = selection()
+  changing = selected.id != previous.id or selected.revision != previous.revision
+  replacing = changing and selected.id != ""
+  until_at = time() + 1.
+  let (prepared, rest) = if replacing then prepare_ordered(selected.tracks, until_at) else ([], []) end
+  if replacing and list.is_empty(prepared) then "invalid"
+  elsif updating_playlist() then
+    list.iter(request.destroy, prepared)
+    "unconfirmed"
+  else
+    transferred = ref(false)
+    def commit() =
+      if changing then
+        # Fill the queue before asking the source to retire its current track.
+        replace_ordered_queue(prepared)
+        transferred := true
+        if enabled() and publishing() then
+          handover_waiting := live.is_ready()
+          handover_at := time()
+        end
+        if null.defined(ordered.current()) and
+           not list.exists(fun (item) -> is_current(request.id(item)), prepared) then ordered.skip() end
+        remaining := rest
+        pending_repeat := -1
+      elsif previous.repeat and not selected.repeat and pending_repeat() >= 0 then
+        # Once the new cycle is playing, finish it. Otherwise cancel only its prefetch.
+        rid = pending_repeat()
+        if rid >= 0 and not is_current(rid) then
+          replace_ordered_queue([])
+          if not is_current(rid) then remaining := [] end
+        end
+        pending_repeat := -1
+      end
+      # Keep the old selection readable until all fallible queue operations finish.
+      selection := selected
+    end
+    updating_playlist := true
+    reply = try
+      while fetching() and time() < until_at and allowed() do thread.pause(0.005) end
+      if not allowed() then "expired"
+      elsif fetching() then "unconfirmed"
+      elsif start then enable_when(allowed, commit)
+      else
+        commit()
+        "ok"
+      end
+    catch _ do "unconfirmed" end
     updating_playlist := false
-    "invalid"
+    if not transferred() then list.iter(request.destroy, prepared) end
+    reply
   end
+end
+
+def playlist_reload(_) =
+  try apply_playlist(read_playlist()) catch _ do "invalid" end
+end
+
+# An operator switch or repeat change is a candidate until acknowledged.
+# A delayed command must never pick up a newer candidate from this path.
+def manual_selection(args) =
+  try
+    let json.parse (ticket : {id : string, revision : string, repeat : bool}) = args
+    candidate = read_playlist_file("/var/lib/l8nite-tx/playlists/scheduled.json")
+    if candidate.id != ticket.id or candidate.revision != ticket.revision or
+       candidate.repeat != ticket.repeat then "invalid"
+    else apply_playlist(candidate) end
+  catch _ do "unconfirmed" end
 end
 
 def scheduled_start(args) =
@@ -423,26 +528,16 @@ def scheduled_start(args) =
     if not in_window() then "expired"
     else
       candidate = read_playlist_file("/var/lib/l8nite-tx/playlists/scheduled.json")
-      if candidate.id == "" or candidate.revision != ticket.revision or not can_apply_playlist(candidate) then "invalid"
-      elsif not in_window() then "expired"
-      else
-        apply_playlist(candidate)
-        enable_when(in_window)
-      end
+      if candidate.id == "" or candidate.revision != ticket.revision or
+         not string.match(pattern="^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$", ticket.revision) then "invalid"
+      else apply_playlist(start=true, allowed=in_window, candidate) end
     end
-  catch _ do
-    updating_playlist := false
-    "unconfirmed"
-  end
+  catch _ do "unconfirmed" end
 end
 
 def playlist_selection(_) =
   selected = selection()
-  if selection_known() then
-    json.stringify({id=selected.id, revision=selected.revision, repeat=selected.repeat})
-  else
-    "null"
-  end
+  json.stringify({id=selected.id, revision=selected.revision, repeat=selected.repeat})
 end
 
 empty_track_identity = {path=(null() : string?), title=(null() : string?), artist=(null() : string?)}
@@ -491,6 +586,7 @@ def now_playing_time(_) =
 end
 
 server.register(namespace="tx", "status", transmitter_status)
+server.register(namespace="tx", "inputs", transmitter_inputs)
 server.register(namespace="tx", "level", transmitter_level)
 server.register(namespace="tx", "uptime", transmitter_uptime)
 server.register(namespace="tx", "start", transmitter_start)
@@ -499,6 +595,7 @@ server.register(namespace="tx", "skip", rotation_skip)
 server.register(namespace="tx", "reload", rotation_reload)
 server.register(namespace="tx", "sync_library", sync_library)
 server.register(namespace="tx", "playlist", playlist_reload)
+server.register(namespace="tx", "manual_selection", manual_selection)
 server.register(namespace="tx", "scheduled_start", scheduled_start)
 server.register(namespace="tx", "selection", playlist_selection)
 server.register(namespace="tx", "now", now_playing_time)

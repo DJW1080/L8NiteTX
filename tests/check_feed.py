@@ -3,6 +3,7 @@
 import hashlib
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -29,15 +30,48 @@ class StateTests(unittest.TestCase):
     def test_full_release_refuses_a_live_input_but_the_feed_still_counts_as_on_air(self):
         active = {"icestats": {"source": {"listenurl": "http://local/studio.ogg"}}}
         with patch.object(feed.Endpoint, "json", return_value=active), \
+                patch.object(feed, "transmitter_reply", return_value="idle") as inputs, \
                 patch.object(feed, "transmitter_status", return_value="studio") as status:
             self.assertEqual(feed.preflight(), "on-air")
             with self.assertRaisesRegex(feed.ProbeError, "live studio source"):
                 feed.preflight(restarting=True)
             status.return_value = "rotation"
             self.assertEqual(feed.preflight(restarting=True), "on-air")
+            inputs.assert_called_once_with(b"tx.inputs")
+            for connected in ("microphone", "studio", "unknown"):
+                inputs.return_value = connected
+                self.assertEqual(feed.preflight(), "on-air")
+                with self.assertRaisesRegex(feed.ProbeError, "microphone"):
+                    feed.preflight(restarting=True)
+                with self.assertRaisesRegex(feed.ProbeError, "microphone"):
+                    feed.require_idle_inputs(recovery=True)
             status.return_value = "waiting"
             with self.assertRaises(feed.ProbeError):
                 feed.preflight(restarting=True)
+
+    def test_legacy_inputs_and_recovery_without_a_running_transmitter(self):
+        with patch.object(feed, "transmitter_reply", return_value="ERROR: unknown command") as reply, \
+                patch.object(feed, "transmitter_status", return_value="rotation"):
+            for state, connected in (("01", True), ("03", True), ("08", True), ("0A", False)):
+                table = f"sl local_address rem_address st\n1: 0100007F:1F45 0100007F:FF02 {state}\n"
+                with patch.object(Path, "open", side_effect=lambda: io.StringIO(table)):
+                    if connected:
+                        with self.assertRaises(feed.ProbeError):
+                            feed.require_idle_inputs()
+                    else:
+                        feed.require_idle_inputs()
+            with patch.object(Path, "open", return_value=io.StringIO("invalid")):
+                with self.assertRaises(feed.ProbeError):
+                    feed.require_idle_inputs()
+            for missing in (ConnectionRefusedError, FileNotFoundError):
+                reply.side_effect = missing
+                with patch.object(feed, "legacy_input_connected", return_value=False) as legacy:
+                    with self.assertRaises(missing):
+                        feed.require_idle_inputs()
+                    feed.require_idle_inputs(recovery=True)
+                    legacy.return_value = True
+                    with self.assertRaises(feed.ProbeError):
+                        feed.require_idle_inputs(recovery=True)
 
     def test_native_feed_cannot_be_resampled_downmixed_or_bit_reduced_to_pass(self):
         for rate, layout, fmt, valid in [(44100, "stereo", "s16", True),

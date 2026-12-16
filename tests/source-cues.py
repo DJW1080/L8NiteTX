@@ -1,6 +1,7 @@
 """Run against the installed Liquidsoap and FFmpeg with a private loopback Icecast sink."""
 import array
 import base64
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -11,6 +12,7 @@ import threading
 import time
 import unittest
 from uuid import uuid4
+from unittest.mock import patch
 from urllib.request import Request, urlopen
 
 
@@ -39,12 +41,44 @@ class SourceCues(unittest.TestCase):
             harbor_port = harbor.getsockname()[1]
             harbor.close()
             control = root / 'control.sock'
+            spec = importlib.util.spec_from_file_location('feed', station.with_name('check-feed.py'))
+            feed = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(feed)
+            feed.CONTROL_SOCKET = str(control)
+            self.enterContext(patch.object(feed.Endpoint, 'json', return_value={
+                'icestats': {'source': {'listenurl': 'http://local/studio.ogg'}}}))
             config = station.read_text().replace('/var/lib/l8nite-tx', str(root)).replace('/run/l8nite-tx/control.sock', str(control))
             config = config.replace('port=8018', f'port={sink.getsockname()[1]}').replace('port=8005', f'port={harbor_port}')
-            # Advance the disposable transmitter clock only after it changes selection.
-            expire_marker = root / 'expire-after-selection'
+            # Expire at the commit boundary, after staging removal of the stop marker.
+            off_air = root / 'state/off-air'
+            expire_marker = root / 'expire-at-commit'
             config = config.replace('at = time()\n      at >= ticket.deadline',
-                f'at = if file.exists("{expire_marker}") and selection().revision == ticket.revision then ticket.deadline else time() end\n      at >= ticket.deadline')
+                f'at = if file.exists("{expire_marker}") and not file.exists(off_air) then ticket.deadline else time() end\n      at >= ticket.deadline')
+            # Hold the next cycle between the callback and the background queue.
+            delay_repeat = root / 'delay-repeat'
+            fetching_repeat = root / 'fetching-repeat'
+            config = config.replace('pending_repeat := request.id(track)',
+                f'''pending_repeat := request.id(track)
+        if file.exists("{delay_repeat}") then
+          file.touch("{fetching_repeat}")
+          thread.pause(0.4)
+        end''')
+            self.assertIn(str(expire_marker), config)
+            self.assertIn(str(fetching_repeat), config)
+            # Exercise error cleanup at the queue boundary, after validation.
+            fail_queue = root / 'fail-queue'
+            config = config.replace('replace_ordered_queue(prepared)', f'''if file.exists("{fail_queue}") then
+          error.raise(error.not_found, "fixture queue error")
+        end
+        replace_ordered_queue(prepared)''')
+            self.assertIn(str(fail_queue), config)
+            config = config.replace('def rec prepare_ordered', 'last_probe = ref((null() : request?))\ndef rec prepare_ordered')
+            config = config.replace('probe = request.create(first)', 'probe = request.create(first)\n      last_probe := null(probe)')
+            config += '\nserver.register(namespace="fixture", "probe", fun (_) -> request.status(null.get(last_probe())))\n'
+            config += '''
+server.register(namespace="fixture", "wrap", fun (_) ->
+  json.stringify(list.exists(fun (track) -> request.id(track) == pending_repeat(), ordered.queue())))
+'''
             config += '\nserver.register(namespace="fixture", "library", fun (_) -> json.stringify(known_entries()))\n'
             (root / 'station.liq').write_text(config)
             streams = []
@@ -62,7 +96,7 @@ class SourceCues(unittest.TestCase):
                             pass
                         streams.append(bytearray())
                         client.sendall(b'HTTP/1.0 200 OK\r\n\r\n')
-                        while chunk := data.read(4096):
+                        while chunk := data.read1(4096):
                             streams[-1].extend(chunk)
 
             def command(name):
@@ -101,12 +135,28 @@ class SourceCues(unittest.TestCase):
                         time.sleep(.1)
                     self.fail('Timed out waiting for the source cue: ' + (root / 'source.log').read_text()[-1500:])
 
+                def await_input(expected):
+                    deadline = time.monotonic() + 6
+                    while time.monotonic() < deadline:
+                        if command('tx.inputs') == expected:
+                            if expected == b'idle':
+                                self.assertEqual(feed.preflight(restarting=True), 'on-air')
+                            else:
+                                with self.assertRaises(feed.ProbeError):
+                                    feed.preflight(restarting=True)
+                                with self.assertRaises(feed.ProbeError):
+                                    feed.require_idle_inputs(recovery=True)
+                            return
+                        time.sleep(.05)
+                    self.fail('Missing input status: ' + repr(expected))
+
                 try:
-                    state = snapshot(lambda rows: len({r['sample'] for r in rows}) >= 5, 50)
+                    state = snapshot(lambda rows: len({r['sample'] for r in rows}) >= 5, 90)
+                    self.assertEqual(command('tx.inputs'), b'idle')
                     # Reopening the Icecast source would strand active mobile listeners.
-                    def handover(title, previous):
+                    def handover(title, previous, timeout=5):
                         current = snapshot(lambda rows: len(streams) != 1 or (
-                            rows and rows[0]['title'] == title and rows[0]['sample'] > previous['sample']), 5)
+                            rows and rows[0]['title'] == title and rows[0]['sample'] > previous['sample']), timeout)
                         self.assertEqual(len(streams), 1, 'Icecast reconnected during playlist switch')
                         self.assertEqual(current['session'], state['session'])
                         self.assertEqual(current['zero'], state['zero'])
@@ -121,8 +171,23 @@ class SourceCues(unittest.TestCase):
                     self.assertEqual(command('tx.playlist'), b'ok')  # Restore the original file manually.
                     alpha = handover('Alpha', gamma)
 
+                    # Stale manual selections cannot load another operator's
+                    # candidate. A repeat-only update leaves the queue playing.
+                    def select(candidate):
+                        return command('tx.manual_selection ' + json.dumps({
+                            field: candidate[field] for field in ('id', 'revision', 'repeat')}))
+                    no_repeat = {**original, 'repeat': False}
+                    scheduled_file.write_text(json.dumps(no_repeat))
+                    self.assertEqual(select(original), b'invalid')
+                    self.assertEqual(select({**no_repeat, 'revision': str(uuid4())}), b'invalid')
+                    self.assertEqual(select(no_repeat), b'ok')
+                    self.assertFalse(json.loads(command('tx.selection'))['repeat'])
+                    self.assertEqual(json.loads(active_file.read_text()), original)
+                    scheduled_file.write_text(json.dumps(original))
+                    self.assertEqual(select(original), b'ok')
                     missing = {**scheduled, 'tracks': [str(root / 'music/Missing.flac'), str(root / 'music')]}
                     scheduled_file.write_text(json.dumps(missing))
+                    self.assertEqual(select(missing), b'invalid')
                     self.assertEqual(schedule(missing['revision'], int(time.time()) + 30), b'invalid')
                     active_file.write_text(json.dumps(missing))
                     self.assertEqual(command('tx.playlist'), b'invalid')
@@ -131,6 +196,8 @@ class SourceCues(unittest.TestCase):
                     damaged.write_bytes(b'corrupt file')
                     scheduled_file.write_text(json.dumps({**scheduled, 'tracks': [str(damaged)]}))
                     self.assertEqual(schedule(scheduled['revision'], int(time.time()) + 30), b'invalid')
+                    self.assertEqual(command('fixture.probe'), b'destroyed')
+                    scheduled_file.unlink()
                     self.assertEqual(command('tx.status'), b'rotation')
                     active_file.write_text(json.dumps(original))
                     self.assertEqual(json.loads(command('tx.selection'))['id'], original['id'])
@@ -143,6 +210,10 @@ class SourceCues(unittest.TestCase):
                             '-f', 'mp3', f'icecast://source:test@127.0.0.1:{harbor_port}/studio'],
                             stdin=subprocess.DEVNULL, stderr=log) as dj:
                         try:
+                            await_input(b'studio')
+                            # A connected DJ is already protected while the music
+                            # is still playing during the three-second prebuffer.
+                            self.assertEqual(command('tx.status'), b'rotation')
                             live = snapshot(lambda rows: rows and rows[0]['path'] is None and rows[0]['title'] is None, 12)
                             self.assertTrue(live['cues'][0]['studio'])
                             self.assertTrue(json.loads(command('tx.now'))['studio'])
@@ -163,8 +234,24 @@ class SourceCues(unittest.TestCase):
                             self.assertEqual(history['zero'], state['zero'])
                             self.assertEqual(history['cues'][0]['sample'], two[0]['sample'])
                             self.assertIsNone(history['closedAt'])
+                            scheduled_file.write_text(json.dumps(scheduled))
+                            self.assertEqual(select(scheduled), b'ok')
+                            time.sleep(.7)  # The DJ outlasts the normal handover window.
+                            self.assertEqual(command('tx.status'), b'studio')
                         finally:
                             dj.terminate()
+                    resumed = handover('Gamma', two[0], timeout=12)
+                    scheduled_file.unlink()
+                    self.assertEqual(command('tx.playlist'), b'ok')
+                    handover('Alpha', resumed)
+                    # Wait for an Ogg page past the hand-back before stopping the
+                    # encoder. A cue can precede its packet by several FLAC blocks.
+                    deadline = time.monotonic() + 6
+                    while time.monotonic() < deadline:
+                        page = streams[0].rfind(b'OggS\x00')
+                        if page >= 0 and int.from_bytes(streams[0][page+6:page+14], 'little', signed=True) > resumed['sample'] - state['zero']:
+                            break
+                        time.sleep(.05)
                     self.assertEqual(command('tx.stop'), b'ok')
                     deadline = time.monotonic() + 6
                     while time.monotonic() < deadline:
@@ -220,20 +307,95 @@ class SourceCues(unittest.TestCase):
 
                     self.assertEqual(schedule(candidate['revision'], int(time.time()) - 1), b'expired')
                     self.assertEqual(schedule(str(uuid4()), int(time.time()) + 30), b'invalid')
+                    scheduled_file.write_text(json.dumps({**candidate, 'revision': ''}))
+                    self.assertEqual(schedule('', int(time.time()) + 30), b'invalid')
+                    scheduled_file.write_text(json.dumps(candidate))
                     self.assertEqual(json.loads(command('tx.selection')), public_selection(original))
                     self.assertEqual(command('tx.status'), b'stopped')
+                    self.assertTrue(off_air.is_file())
                     expire_marker.touch()
-                    self.assertEqual(schedule(candidate['revision'], int(time.time()) + 30), b'selected-expired')
+                    self.assertEqual(schedule(candidate['revision'], int(time.time()) + 30), b'expired')
                     self.assertEqual(command('tx.status'), b'stopped')
                     self.assertEqual(len(streams), 1)
-                    self.assertEqual(json.loads(command('tx.selection')), public_selection(candidate))
+                    self.assertEqual(json.loads(command('tx.selection')), public_selection(original))
+                    self.assertTrue(off_air.is_file())
                     expire_marker.unlink()
+                    self.assertEqual(command('fixture.probe'), b'destroyed')
+                    fail_queue.touch()
+                    self.assertEqual(schedule(candidate['revision'], int(time.time()) + 30), b'unconfirmed')
+                    self.assertEqual(command('fixture.probe'), b'destroyed')
+                    self.assertEqual(command('tx.status'), b'stopped')
+                    self.assertTrue(off_air.is_file())
+                    self.assertEqual(json.loads(command('tx.selection')), public_selection(original))
+                    fail_queue.unlink()
+                    # A failed unlink must not report a successful start.
+                    off_air.unlink()
+                    off_air.mkdir()
+                    self.assertNotEqual(command('tx.start'), b'ok')
+                    self.assertNotEqual(schedule(candidate['revision'], int(time.time()) + 30), b'ok')
+                    self.assertEqual(command('tx.status'), b'stopped')
+                    self.assertEqual(json.loads(command('tx.selection')), public_selection(original))
+                    off_air.rmdir()
+                    off_air.touch()
                     self.assertEqual(schedule(candidate['revision'], int(time.time()) + 30), b'ok')
+                    self.assertFalse(off_air.exists())
                     self.assertEqual(json.loads(command('tx.selection')), public_selection(candidate))
                     self.assertNotEqual(command('tx.status'), b'stopped')
                     restarted = snapshot(lambda rows: bool(rows), 6)
                     self.assertNotEqual(restarted['session'], state['session'])
+                    self.assertLessEqual(sum(r['sample'] <= restarted['zero'] for r in restarted['cues']), 1)
+                    self.assertFalse(any(r['studio'] for r in restarted['cues']))
+                    self.assertEqual(json.loads(command('tx.cues history'))[0], closed)
                     self.assertEqual(len(streams), 2)
+                    await_input(b'idle')
+                    with subprocess.Popen(['ffmpeg', '-nostdin', '-v', 'error', '-re', '-f', 'lavfi', '-i',
+                            'sine=r=48000', '-ac', '1', '-c:a', 'pcm_s16le', '-content_type', 'audio/x-l8nite-talk',
+                            '-f', 'wav', f'icecast://microphone:test@127.0.0.1:{harbor_port}/talk'],
+                            stdin=subprocess.DEVNULL, stderr=log) as mic:
+                        try:
+                            await_input(b'microphone')
+                            time.sleep(.6)
+                            self.assertEqual(command('tx.inputs'), b'microphone')
+                            self.assertEqual(command('tx.status'), b'rotation')
+                        finally:
+                            mic.terminate()
+                    await_input(b'idle')
+
+                    # Disable repeat during an in-flight wrap. The last track must
+                    # finish once, leaving the selected source waiting, not shuffled.
+                    delay_repeat.touch()
+                    loop = {**scheduled, 'revision': str(uuid4())}
+                    scheduled_file.write_text(json.dumps(loop))
+                    self.assertEqual(select(loop), b'ok')
+                    deadline = time.monotonic() + 4
+                    while not fetching_repeat.exists() and time.monotonic() < deadline:
+                        time.sleep(.02)
+                    self.assertTrue(fetching_repeat.exists())
+                    once = {**loop, 'repeat': False}
+                    scheduled_file.write_text(json.dumps(once))
+                    self.assertEqual(select(once), b'ok')
+                    self.assertEqual(command('tx.status'), b'rotation')
+                    delay_repeat.unlink()
+                    time.sleep(3.2)
+                    self.assertEqual(command('tx.status'), b'waiting')
+                    self.assertEqual(json.loads(command('tx.selection')), public_selection(once))
+                    self.assertFalse(off_air.exists())
+
+                    # Wait until rotation actually resumes, then cancel the following
+                    # cycle after its first request has reached the queue.
+                    scheduled_file.write_text(json.dumps(loop))
+                    self.assertEqual(select(loop), b'ok')
+                    snapshot(lambda rows: rows and rows[0]['title'] == 'Gamma', 5)
+                    deadline = time.monotonic() + 4
+                    while command('fixture.wrap') != b'true' and time.monotonic() < deadline:
+                        time.sleep(.05)
+                    self.assertEqual(command('fixture.wrap'), b'true')
+                    scheduled_file.write_text(json.dumps(once))
+                    self.assertEqual(select(once), b'ok')
+                    self.assertEqual(command('fixture.wrap'), b'false')
+                    self.assertEqual(command('tx.status'), b'rotation')
+                    time.sleep(3.2)
+                    self.assertEqual(command('tx.status'), b'waiting')
                 finally:
                     process.terminate()
                     process.wait(timeout=10)
@@ -247,7 +409,8 @@ class SourceCues(unittest.TestCase):
             expected = sorted({r['sample'] - state['zero'] for r in state['cues'] if r['sample'] > state['zero']})
             self.assertEqual(observed[:3], expected[:3])
             self.assertEqual([expected[1] - expected[0], expected[2] - expected[1]], [103799, 48533])
-            for cue in (gamma, alpha, beta):
+            for cue in (gamma, alpha, beta, resumed):
+                self.assertLess(cue['sample'] - state['zero'], len(pcm), cue['title'])
                 self.assertIn(cue['sample'] - state['zero'], observed, cue['title'])
 
 

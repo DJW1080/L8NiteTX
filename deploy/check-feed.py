@@ -19,6 +19,8 @@ from urllib.parse import urljoin, urlsplit
 
 STATES = ("on-air", "offline-stopped", "offline-waiting")
 MOUNTS = {"/studio.ogg", "/live.mp3"}
+OFF_AIR = Path("/var/lib/l8nite-tx/state/off-air")
+CONTROL_SOCKET = "/run/l8nite-tx/control.sock"
 
 
 class ProbeError(Exception):
@@ -144,11 +146,11 @@ def mounts(document):
     return result
 
 
-def transmitter_status():
+def transmitter_reply(command):
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as control:
         control.settimeout(2)
-        control.connect("/run/l8nite-tx/control.sock")
-        control.sendall(b"tx.status\n")
+        control.connect(CONTROL_SOCKET)
+        control.sendall(command + b"\n")
         data = b""
         deadline = time.monotonic() + 2
         while len(data) < 4096 and time.monotonic() < deadline:
@@ -156,10 +158,47 @@ def transmitter_status():
             if not chunk:
                 break
             data += chunk
-            match = re.fullmatch(rb"\s*(stopped|waiting|rotation|studio)\r?\nEND\r?\n", data)
+            match = re.fullmatch(rb"\s*([^\r\n]+)\r?\nEND\r?\n", data)
             if match:
                 return match[1].decode()
-    raise ProbeError("Liquidsoap did not return a transmitter state.")
+    raise ProbeError("Liquidsoap did not return a complete response.")
+
+
+def transmitter_status():
+    value = transmitter_reply(b"tx.status")
+    require(value in ("stopped", "waiting", "rotation", "studio"), "Unknown transmitter state.")
+    return value
+
+
+def legacy_input_connected():
+    # The preceding transmitter has no tx.inputs. Both its inputs accept
+    # loopback IPv4 connections on port 8005, including prebuffering sources.
+    # Never infer idle from an unavailable or malformed connection table.
+    with Path("/proc/net/tcp").open() as table:
+        require("local_address" in table.readline(), "Cannot check legacy studio connections.")
+        for row in table:
+            fields = row.split()
+            require(len(fields) >= 4, "Invalid studio connection table.")
+            if fields[1] == f"0100007F:{8005:04X}" and fields[3] in {"01", "03", "08"}:
+                return True
+    return False
+
+
+def require_idle_inputs(recovery=False):
+    try:
+        value = transmitter_reply(b"tx.inputs")
+    except (FileNotFoundError, ConnectionRefusedError):
+        # Recovery may be restoring a stopped transmitter. Do not require a
+        # working relay or Icecast to be able to put the old release back.
+        if not recovery:
+            raise
+        require(not legacy_input_connected(), "A studio input is still connected.")
+        return
+    if value.startswith("ERROR: unknown command"):
+        require(not legacy_input_connected() and transmitter_status() != "studio",
+                "A studio input is still connected to the previous transmitter.")
+        return
+    require(value == "idle", "Cannot restart while a microphone, AUX or DJ input is active or unverified.")
 
 
 def station_state(active, transmitter):
@@ -176,7 +215,10 @@ def preflight(*, restarting=False):
     source = transmitter_status()
     if restarting and source == "studio":
         raise ProbeError("A live studio source is connected. Finish the AUX or DJ set before restarting.")
-    return station_state(active, source)
+    state = station_state(active, source)
+    if restarting:
+        require_idle_inputs()
+    return state
 
 
 def decoder(codec, seconds):
@@ -284,7 +326,18 @@ def check_mobile(endpoint):
                 and later["last"] > first["last"], "Mobile stream or timing stopped advancing.")
 
 
-def verify(endpoint, expected, previous=False):
+def confirmed_change(observed):
+    # A static release leaves transport running. Accept a concurrent Stop or
+    # Start only if Liquidsoap, Icecast and persisted transport intent agree.
+    # A silent waiting state is never evidence of an intentional Stop.
+    try:
+        OFF_AIR.lstat()
+    except FileNotFoundError:
+        return observed == "on-air"
+    return observed == "offline-stopped" and not OFF_AIR.is_symlink() and OFF_AIR.is_file()
+
+
+def verify(endpoint, expected, previous=False, static=False):
     settings = endpoint.json("station.json")
     mount = settings.get("mount")
     require(settings.get("mode") == "live" and (mount == "/studio.ogg" or (previous and mount == "/live.mp3")),
@@ -293,7 +346,8 @@ def verify(endpoint, expected, previous=False):
     require(isinstance(status_url, str) and status_url.strip(), "Set a statusUrl in station.json.")
     active = mounts(endpoint.json(status_url))
     observed = station_state(active, transmitter_status())
-    require(expected == "fresh" or observed == expected, f"Expected {expected}, observed {observed}.")
+    require(expected == "fresh" or observed == expected or (static and confirmed_change(observed)),
+            f"Expected {expected}, observed {observed}.")
     if mount == "/live.mp3":
         if observed == "on-air":
             require(mount in active, "Previous MP3 mount is absent.")
@@ -332,7 +386,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
     commands.add_parser("preflight", help="Print the confirmed station state; unknown exits nonzero.")
-    commands.add_parser("safe-to-restart", help="Confirm a consistent state and refuse an active studio input.")
+    safe = commands.add_parser("safe-to-restart", help="Confirm a consistent state and refuse an active studio input.")
+    safe.add_argument("--recovery", action="store_true", help="Check inputs even if the feed is down.")
     pages = commands.add_parser("pages", help="Verify the player document and the unauthenticated studio through Nginx.")
     pages.add_argument("origin")
     pages.add_argument("index", type=Path)
@@ -341,10 +396,13 @@ def main():
     delivery.add_argument("origin", help="Station origin, including any Technification path prefix")
     delivery.add_argument("state", choices=(*STATES, "fresh"))
     delivery.add_argument("--previous", action="store_true", help="Also accept an older MP3 player during recovery.")
+    delivery.add_argument("--static", action="store_true", help="Allow a confirmed transport change during web updates.")
     args = parser.parse_args()
     try:
         if args.action == "preflight":
             print(retry(preflight, 12))
+        elif args.action == "safe-to-restart" and args.recovery:
+            require_idle_inputs(recovery=True)
         elif args.action == "safe-to-restart":
             print(preflight(restarting=True))
         elif args.action == "pages":
@@ -355,7 +413,7 @@ def main():
         else:
             endpoint = Endpoint(args.origin)
             with local_health_check(endpoint):
-                print(retry(lambda: verify(endpoint, args.state, args.previous), 60))
+                print(retry(lambda: verify(endpoint, args.state, args.previous, args.static), 60))
     except (OSError, ProbeError, ValueError) as error:
         sys.exit(f"Station {args.action} failed: {error}")
 
