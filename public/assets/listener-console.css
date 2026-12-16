@@ -366,11 +366,12 @@ main.shell { padding-bottom: clamp(26px, 4.6vw, 50px); }
   .station-nav a { min-height: 46px; }
   .receiver-screen { grid-template-columns: minmax(0, 1fr) 43.5%; }
   main.shell { padding-bottom: 12px; }
-  .footer-inner { gap: 6px; padding-block: 0 env(safe-area-inset-bottom, 0px); }
+  .footer-inner { position: relative; gap: 6px; padding-block: 0 env(safe-area-inset-bottom, 0px); }
   .footer-info { justify-content: flex-start; gap: 6px; font-size: 11px; }
+  .footer-format { position: absolute; left: 50%; transform: translateX(-50%); }
   .footer-extra { display: none; }
   .footer-brand strong { margin-right: 0; }
-  .footer-inner .footer-control { min-width: 44px; min-height: 44px; padding-inline: 4px; border: 0; font-size: 12px; }
+  .footer-inner .footer-control { min-width: 44px; min-height: 44px; gap: 4px; padding-inline: 2px; border: 0; font-size: 12px; }
 }
 @media (max-width: 620px) {
   .shell { width: calc(100% - 24px); }
@@ -444,6 +445,7 @@ main.shell { padding-bottom: clamp(26px, 4.6vw, 50px); }
   .level-control [data-phone-volume] { font-size: 11px; line-height: 1.2; }
 }
 @media (max-width: 370px) {
+  .footer-inner .footer-control svg { display: none; }
   .balance-reading { justify-content: center; }
   .balance-reading > span { display: none; }
   .masthead h1 { font-size: 25px; }
